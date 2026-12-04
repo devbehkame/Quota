@@ -18,6 +18,9 @@ pub struct Settings {
     pub widget: WidgetSettings,
     /// Kept for older config files; updates are always automatic now.
     pub auto_update: bool,
+    /// "On this PC" for Claude counts only replies made while that account was
+    /// signed in, for people who switch accounts with `/login`.
+    pub split_claude_logins: bool,
 }
 
 impl Default for Settings {
@@ -29,6 +32,7 @@ impl Default for Settings {
             theme: "system".into(),
             widget: WidgetSettings::default(),
             auto_update: true,
+            split_claude_logins: true,
         }
     }
 }

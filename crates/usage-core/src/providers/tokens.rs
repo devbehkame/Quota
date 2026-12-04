@@ -30,13 +30,28 @@ pub fn session_meter(meters: &[Meter]) -> Option<&Meter> {
     meters.iter().find(|m| m.label.starts_with("Session"))
 }
 
+/// A Claude Code sign-in seen on this PC: from this time on, this email was signed in.
+pub type Login = (DateTime<Utc>, String);
+
+/// Whether a reply logged at `ts` was made while `email` was signed in, going by
+/// the sign-ins seen. Replies from before the first one seen count as its.
+pub fn made_by(logins: &[Login], email: &str, ts: DateTime<Utc>) -> bool {
+    let at = logins.iter().rev().find(|(t, _)| *t <= ts).or(logins.first());
+    at.is_none_or(|(_, e)| e == email)
+}
+
 /// Tokens this account's local tool logged since each of `sinces`, in the same
-/// order; `None` when it keeps no logs on this PC. Blocking: the logs can be
-/// large, so call it off the async threads.
-pub fn for_account(account: &Account, sinces: &[DateTime<Utc>]) -> Option<Vec<TokenUsage>> {
+/// order; `None` when it keeps no logs on this PC. Claude replies are counted
+/// only when `keep` accepts their time. Blocking: the logs can be large, so
+/// call it off the async threads.
+pub fn for_account(
+    account: &Account,
+    sinces: &[DateTime<Utc>],
+    keep: &dyn Fn(DateTime<Utc>) -> bool,
+) -> Option<Vec<TokenUsage>> {
     let over = account.data_path.as_deref();
     match account.kind {
-        ProviderKind::ClaudePlan => Some(claude(&super::config_dir(over, "CLAUDE_CONFIG_DIR", ".claude")?, sinces)),
+        ProviderKind::ClaudePlan => Some(claude(&super::config_dir(over, "CLAUDE_CONFIG_DIR", ".claude")?, sinces, keep)),
         ProviderKind::CodexPlan => Some(codex(&super::codex_plan::sessions_dir(over)?, sinces)),
         _ => None,
     }
@@ -83,22 +98,27 @@ fn n(v: &Value) -> u64 {
 /// Claude Code: `projects/**/<session>.jsonl`, one line per reply with its
 /// `message.usage`. A reply can be written more than once (streaming, resumed
 /// sessions), so each message/request pair is counted once.
-pub fn claude(config_dir: &Path, sinces: &[DateTime<Utc>]) -> Vec<TokenUsage> {
+pub fn claude(config_dir: &Path, sinces: &[DateTime<Utc>], keep: &dyn Fn(DateTime<Utc>) -> bool) -> Vec<TokenUsage> {
     let mut out = empty(sinces);
     let mut seen = HashSet::new();
     for path in logs_since(&config_dir.join("projects"), earliest(sinces)) {
         for line in lines(&path).filter(|l| l.contains("\"usage\"")) {
-            add_claude_line(&line, &mut seen, &mut out);
+            add_claude_line(&line, &mut seen, &mut out, keep);
         }
     }
     out
 }
 
 /// Adds one log line to every window it falls in.
-pub(crate) fn add_claude_line(line: &str, seen: &mut HashSet<String>, out: &mut [TokenUsage]) {
+pub(crate) fn add_claude_line(
+    line: &str,
+    seen: &mut HashSet<String>,
+    out: &mut [TokenUsage],
+    keep: &dyn Fn(DateTime<Utc>) -> bool,
+) {
     let Ok(v) = serde_json::from_str::<Value>(line) else { return };
     let Some(ts) = timestamp(&v["timestamp"]) else { return };
-    if v["type"].as_str() != Some("assistant") || out.iter().all(|t| ts < t.since) {
+    if v["type"].as_str() != Some("assistant") || out.iter().all(|t| ts < t.since) || !keep(ts) {
         return;
     }
     let msg = &v["message"];
@@ -173,6 +193,17 @@ mod tests {
     }
 
     #[test]
+    fn replies_go_to_whoever_was_signed_in() {
+        let logins: Vec<Login> = vec![(at("2026-10-10T00:00:00Z"), "a@x".into()), (at("2026-10-12T00:00:00Z"), "b@x".into())];
+        assert!(made_by(&logins, "a@x", at("2026-10-01T00:00:00Z"))); // before tracking: the first login's
+        assert!(made_by(&logins, "a@x", at("2026-10-11T00:00:00Z")));
+        assert!(!made_by(&logins, "b@x", at("2026-10-11T00:00:00Z")));
+        assert!(made_by(&logins, "b@x", at("2026-10-12T00:00:00Z")));
+        assert!(!made_by(&logins, "a@x", at("2026-10-13T00:00:00Z")));
+        assert!(made_by(&[], "a@x", at("2026-10-13T00:00:00Z")));
+    }
+
+    #[test]
     fn weekly_meter_prefers_all_models() {
         let meters = vec![
             Meter::percent("Session (5-hour)", 10.0, None),
@@ -203,7 +234,7 @@ mod tests {
             reply("old", "2026-10-01T10:00:00Z"), // before the window
             r#"{"type":"user","timestamp":"2026-10-13T10:00:00Z","message":{"usage":{"input_tokens":99}}}"#.into(),
         ] {
-            add_claude_line(&l, &mut seen, &mut out);
+            add_claude_line(&l, &mut seen, &mut out, &|_| true);
         }
         let t = &out[0];
         assert_eq!((t.input, t.output, t.cache_write, t.cache_read), (20, 10, 200, 2000));

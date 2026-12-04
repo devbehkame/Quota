@@ -3,37 +3,84 @@
 //! counts this PC's tokens since then from the local logs, and estimates this
 //! PC's share of each limit. What it needs to remember is kept in `weekly.json`
 //! next to the settings, so the estimates carry over app restarts.
+//!
+//! Claude Code logs don't say which account made a reply, so switching accounts
+//! with `/login` would mix them. Each refresh notes who is signed in (kept in
+//! `logins.json`) and, with the setting on, counts only the signed-in account's replies.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
+use serde::Serialize;
 use tauri::{AppHandle, Manager};
-use usage_core::providers::tokens;
+use usage_core::providers::claude_plan::credentials_path;
+use usage_core::providers::tokens::{self, Login};
 use usage_core::weekly::{self, Track};
 use usage_core::{Account, Meter, Period, ProviderKind, Usage};
 
 pub struct Weeks {
     path: PathBuf,
     tracks: Mutex<HashMap<String, Track>>,
+    logins_path: PathBuf,
+    /// account id -> the Claude Code sign-ins seen for its folder, oldest first.
+    logins: Mutex<HashMap<String, Vec<Login>>>,
+}
+
+fn read_json<T: serde::de::DeserializeOwned + Default>(path: &PathBuf) -> T {
+    std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+fn write_json(path: &PathBuf, value: &impl Serialize) {
+    let Ok(json) = serde_json::to_vec(value) else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, json).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
 }
 
 impl Weeks {
     pub fn load(path: PathBuf) -> Self {
-        let tracks = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        Weeks { path, tracks: Mutex::new(tracks) }
+        let logins_path = path.with_file_name("logins.json");
+        Weeks {
+            tracks: Mutex::new(read_json(&path)),
+            logins: Mutex::new(read_json(&logins_path)),
+            path,
+            logins_path,
+        }
     }
 
     fn save(&self, tracks: &HashMap<String, Track>) {
-        let Ok(json) = serde_json::to_vec(tracks) else { return };
-        if let Some(dir) = self.path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+        write_json(&self.path, tracks);
+    }
+
+    /// Notes who is signed in to Claude Code for this account; returns the sign-ins seen.
+    fn note_login(&self, account: &Account, email: &str, now: DateTime<Utc>) -> Vec<Login> {
+        let mut all = self.logins.lock().unwrap();
+        let list = all.entry(account.id.clone()).or_default();
+        if list.last().is_some_and(|l| l.1 == email) {
+            return list.clone();
         }
-        let tmp = self.path.with_extension("json.tmp");
-        if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.path);
-        }
+        // shortcut: a switch is only noticed at the next refresh. The sign-in file's
+        // write time dates it closer, unless a token renewal rewrote it since; watch
+        // the file instead if that proves too coarse.
+        let previous = list.last().map(|l| l.0);
+        let at = credentials_path(account.data_path.as_deref())
+            .and_then(|p| p.metadata().ok()?.modified().ok())
+            .map(DateTime::<Utc>::from)
+            .filter(|t| *t <= now && previous.is_some_and(|p| *t > p))
+            .unwrap_or(now);
+        list.push((at, email.to_owned()));
+        // Two weeks covers any window; keep the sign-in that was current before them too.
+        let old = list.iter().filter(|l| l.0 < now - Duration::days(14)).count();
+        list.drain(..old.saturating_sub(1));
+        let seen = list.clone();
+        write_json(&self.logins_path, &*all);
+        seen
     }
 }
 
@@ -77,10 +124,20 @@ pub async fn apply(app: &AppHandle, account: &Account, usage: &mut Usage) {
         return;
     }
     let sinces: Vec<_> = plans.iter().map(|(_, _, t)| t.window_start).collect();
+    // Sign-ins are noted even with the setting off, so turning it on has history to go by.
+    let only = match (account.kind, usage.signed_in_as.as_deref()) {
+        (ProviderKind::ClaudePlan, Some(email)) => Some((weeks.note_login(account, email, now), email.to_owned())),
+        _ => None,
+    };
+    let split = app.state::<crate::commands::AppState>().config.lock().unwrap().settings.split_claude_logins;
+    let only = only.filter(|_| split);
     let acc = account.clone();
-    let Some(counts) =
-        tauri::async_runtime::spawn_blocking(move || tokens::for_account(&acc, &sinces)).await.ok().flatten()
-    else {
+    let Some(counts) = tauri::async_runtime::spawn_blocking(move || {
+        tokens::for_account(&acc, &sinces, &|ts| only.as_ref().is_none_or(|(l, e)| tokens::made_by(l, e, ts)))
+    })
+    .await
+    .ok()
+    .flatten() else {
         return; // no local logs: nothing to show
     };
 

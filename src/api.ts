@@ -88,6 +88,8 @@ export interface Settings {
   theme: "system" | "light" | "dark";
   widget: WidgetSettings;
   autoUpdate: boolean;
+  /** "On this PC" for Claude counts only the signed-in account's replies. */
+  splitClaudeLogins: boolean;
 }
 
 export interface UpdateStatus {

@@ -981,6 +981,14 @@ async function openSettings() {
         settingRow("Auto-refresh", "How often to check all accounts.", interval),
         settingRow("Keep running in the tray", "Closing the window hides it to the system tray.", trayToggle),
         settingRow(isWindows ? "Start with Windows" : "Start at login", "Launch minimized to the tray when you sign in.", autostartToggle),
+        settingRow(
+          "Split Claude usage by login",
+          "If you switch Claude accounts with /login, \u201cOn this PC\u201d counts only what the signed-in account used. A switch is noticed at the next refresh.",
+          toggle(s.splitClaudeLogins ?? true, (v) => {
+            s.splitClaudeLogins = v;
+            void save();
+          }),
+        ),
       ),
       widgetSettings(s, save),
       await updateSettings(),
