@@ -109,6 +109,8 @@ export interface WidgetSettings {
   slots: WidgetSlot[];
   /** A second, thinner bar under each slot for its weekly limit. */
   weeklyBar: boolean;
+  /** Hovering an item shows its details card; when off, a click does. */
+  hoverCard: boolean;
 }
 
 export interface AppView {

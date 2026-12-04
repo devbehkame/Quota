@@ -99,6 +99,7 @@ pub fn run() {
             widget::widget_state,
             widget::widget_layout,
             widget::widget_open_main,
+            widget::widget_menu,
             widget::widget_reset_position,
             hovercard::widget_hover,
             hovercard::widget_unhover,

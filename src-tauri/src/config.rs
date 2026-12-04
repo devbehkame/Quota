@@ -34,7 +34,7 @@ impl Default for Settings {
 }
 
 /// The small always-on-top strip that sits on the taskbar.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct WidgetSettings {
     pub enabled: bool,
@@ -42,6 +42,14 @@ pub struct WidgetSettings {
     pub slots: Vec<WidgetSlot>,
     /// A second, thinner bar under each slot for its weekly limit. Off by default.
     pub weekly_bar: bool,
+    /// Hovering an item shows its details card. When off, a click shows it instead.
+    pub hover_card: bool,
+}
+
+impl Default for WidgetSettings {
+    fn default() -> Self {
+        WidgetSettings { enabled: false, slots: Vec::new(), weekly_bar: false, hover_card: true }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

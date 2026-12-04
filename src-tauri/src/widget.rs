@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::Serialize;
+use tauri::menu::{Menu, MenuItem};
 use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder,
@@ -157,6 +158,8 @@ pub struct WidgetView {
     light_taskbar: bool,
     /// Show the weekly bar under each slot.
     weekly_bar: bool,
+    /// Show the details card on hover (otherwise on click).
+    hover_card: bool,
 }
 
 /// What the widget should show: exactly the slots chosen in Settings.
@@ -182,13 +185,26 @@ pub fn widget_state(app: AppHandle) -> WidgetView {
         let snaps = state.snapshots.lock().unwrap();
         items.iter().filter_map(|i| snaps.get(&i.account_id).cloned()).collect()
     };
-    let weekly_bar = state.config.lock().unwrap().settings.widget.weekly_bar;
-    WidgetView { items, snapshots, light_taskbar: light_taskbar(), weekly_bar }
+    let (weekly_bar, hover_card) = {
+        let w = &state.config.lock().unwrap().settings.widget;
+        (w.weekly_bar, w.hover_card)
+    };
+    WidgetView { items, snapshots, light_taskbar: light_taskbar(), weekly_bar, hover_card }
 }
 
 #[tauri::command]
 pub fn widget_open_main(app: AppHandle) {
     tray::show_main(&app);
+}
+
+/// Right-click on the widget: a small native menu with "Open app".
+#[tauri::command]
+pub fn widget_menu(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+    crate::hovercard::hide_now(&app);
+    // "show" is handled by the tray's menu handler, which receives every menu event.
+    let open = MenuItem::with_id(&app, "show", "Open app", true, None::<&str>).map_err(|e| e.to_string())?;
+    let menu = Menu::with_items(&app, &[&open]).map_err(|e| e.to_string())?;
+    window.popup_menu(&menu).map_err(|e| e.to_string())
 }
 
 /// Forgets a dragged position and docks the widget next to the clock again.

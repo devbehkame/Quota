@@ -19,6 +19,7 @@ interface WidgetView {
   snapshots: Snapshot[];
   lightTaskbar: boolean;
   weeklyBar: boolean;
+  hoverCard: boolean;
 }
 
 const root = document.getElementById("widget")!;
@@ -92,9 +93,12 @@ function slot(it: WidgetItem): SlotEls {
     h("span", { class: "icon", style: { "--accent": p.color } }, logo(it.kind, 13)),
     h("span", { class: "value" }, num, mini, week),
   );
-  // Hovering shows the full details card above this item.
+  // Hovering (or clicking, with hover turned off) shows the full details card above this item.
   el.addEventListener("mouseenter", () => {
-    void invoke("widget_hover", { accountId: it.accountId, offsetX: el.getBoundingClientRect().left });
+    if (view?.hoverCard) showCard(it, el);
+  });
+  el.addEventListener("click", () => {
+    if (!view?.hoverCard && clicked) showCard(it, el);
   });
   return { el, num, mini, bar, week, weekBar };
 }
@@ -109,6 +113,10 @@ function paint(s: SlotEls, l: Look) {
   s.week.className = `mini week ${l.week?.cls ?? ""}`.trim();
   s.week.style.visibility = l.week ? "" : "hidden";
   s.weekBar.style.width = `${l.week?.fill ?? 0}%`;
+}
+
+function showCard(it: WidgetItem, el: HTMLElement) {
+  void invoke("widget_hover", { accountId: it.accountId, offsetX: el.getBoundingClientRect().left });
 }
 
 let slots: SlotEls[] = [];
@@ -157,8 +165,11 @@ async function load() {
   render();
 }
 
-// Click opens the app; press-and-drag moves the widget (its position is remembered).
+// Click opens the app (or the card, with hover off); press-and-drag moves the
+// widget (its position is remembered). Right-click offers "Open app".
 let down: { x: number; y: number } | null = null;
+/** Set on a mouseup that was a click, not the end of a drag. */
+let clicked = false;
 root.addEventListener("mousedown", (e) => {
   if (e.button === 0) down = { x: e.screenX, y: e.screenY };
 });
@@ -170,10 +181,14 @@ window.addEventListener("mousemove", (e) => {
   }
 });
 window.addEventListener("mouseup", () => {
-  if (down) void invoke("widget_open_main");
+  clicked = down !== null;
+  if (clicked && view?.hoverCard !== false) void invoke("widget_open_main");
   down = null;
 });
-document.addEventListener("contextmenu", (e) => e.preventDefault());
+document.addEventListener("contextmenu", (e) => {
+  e.preventDefault();
+  void invoke("widget_menu");
+});
 document.documentElement.addEventListener("mouseleave", () => void invoke("widget_unhover"));
 
 async function start() {

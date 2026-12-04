@@ -1175,7 +1175,7 @@ function widgetSettings(s: Settings, save: () => Promise<void>): HTMLElement {
       { class: "settings" },
       settingRow(
         "Show on the taskbar",
-        "Your chosen accounts next to the clock: icon and how much is left. Hover for details, drag to move, click to open Quota.",
+        "Your chosen accounts next to the clock: icon and how much is left. Hover for details, drag to move, click or right-click to open Quota.",
         enabled,
       ),
       slotRows,
@@ -1184,6 +1184,14 @@ function widgetSettings(s: Settings, save: () => Promise<void>): HTMLElement {
         "A second, thinner bar under each account for its weekly limit, coloured yellow or red when it runs low.",
         toggle(s.widget.weeklyBar ?? false, (v) => {
           s.widget = { ...s.widget, weeklyBar: v };
+          void save();
+        }),
+      ),
+      settingRow(
+        "Details on hover",
+        "Hovering an account shows its details card. Turn off to show it on click instead (right-click still opens Quota).",
+        toggle(s.widget.hoverCard ?? true, (v) => {
+          s.widget = { ...s.widget, hoverCard: v };
           void save();
         }),
       ),
