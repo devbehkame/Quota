@@ -54,7 +54,9 @@ pub fn sync(app: &AppHandle) {
     tauri::async_runtime::spawn(async move {
         let ws = app.state::<WidgetState>();
         let _serial = ws.sync_lock.lock().await;
-        match (enabled(&app), app.get_webview_window(LABEL)) {
+        let on = enabled(&app);
+        tray::set_widget_checked(&app, on);
+        match (on, app.get_webview_window(LABEL)) {
             (true, None) => {
                 if let Err(e) = create(&app) {
                     eprintln!("could not create the taskbar widget: {e}");
@@ -197,13 +199,15 @@ pub fn widget_open_main(app: AppHandle) {
     tray::show_main(&app);
 }
 
-/// Right-click on the widget: a small native menu with "Open app".
+/// Right-click on the widget: a small native menu with "Open app" and "Hide widget".
 #[tauri::command]
 pub fn widget_menu(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
     crate::hovercard::hide_now(&app);
-    // "show" is handled by the tray's menu handler, which receives every menu event.
+    // The tray's menu handler receives every menu event: "show" opens the app and
+    // "widget" toggles the widget, which is on while this menu can be opened.
     let open = MenuItem::with_id(&app, "show", "Open app", true, None::<&str>).map_err(|e| e.to_string())?;
-    let menu = Menu::with_items(&app, &[&open]).map_err(|e| e.to_string())?;
+    let hide = MenuItem::with_id(&app, "widget", "Hide widget", true, None::<&str>).map_err(|e| e.to_string())?;
+    let menu = Menu::with_items(&app, &[&open, &hide]).map_err(|e| e.to_string())?;
     window.popup_menu(&menu).map_err(|e| e.to_string())
 }
 

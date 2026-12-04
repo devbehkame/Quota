@@ -1183,7 +1183,7 @@ function widgetSettings(s: Settings, save: () => Promise<void>): HTMLElement {
       { class: "settings" },
       settingRow(
         "Show on the taskbar",
-        "Your chosen accounts next to the clock: icon and how much is left. Hover for details, drag to move, click or right-click to open Quota.",
+        "Your chosen accounts next to the clock: icon and how much is left. Hover for details, drag to move, click to open Quota, right-click to open Quota or hide the widget.",
         enabled,
       ),
       slotRows,

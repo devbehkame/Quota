@@ -7,6 +7,16 @@ use crate::commands::AppState;
 
 const TRAY_ID: &str = "main";
 
+/// The tray's "Taskbar widget" check, kept so other on/off switches can update it.
+pub struct WidgetCheck(CheckMenuItem<tauri::Wry>);
+
+/// Matches the tray's checkmark to whether the widget is on.
+pub fn set_widget_checked(app: &AppHandle, on: bool) {
+    if let Some(c) = app.try_state::<WidgetCheck>() {
+        let _ = c.0.set_checked(on);
+    }
+}
+
 pub fn create(app: &AppHandle) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "Open Quota", true, None::<&str>)?;
     let refresh = MenuItem::with_id(app, "refresh", "Refresh all", true, None::<&str>)?;
@@ -15,6 +25,7 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(app, &[&show, &refresh, &widget, &sep, &quit])?;
+    app.manage(WidgetCheck(widget.clone()));
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip("Quota")

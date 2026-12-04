@@ -3,7 +3,7 @@ import { defineConfig } from "vite";
 
 export default defineConfig({
   clearScreen: false,
-  server: { port: 1420, strictPort: true, watch: { ignored: ["**/src-tauri/**", "**/crates/**"] } },
+  server: { port: 1420, strictPort: true, watch: { ignored: ["**/src-tauri/**", "**/crates/**", "**/target/**"] } },
   build: {
     target: "chrome110",
     minify: "esbuild",
