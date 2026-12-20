@@ -6,7 +6,8 @@ use usage_core::{Account, ProviderKind};
 pub struct Cli {
     var: &'static str,
     default: &'static str,
-    login: &'static str,
+    program: &'static str,
+    login_args: &'static str,
 }
 
 pub fn cli(kind: ProviderKind) -> Option<Cli> {
@@ -14,12 +15,14 @@ pub fn cli(kind: ProviderKind) -> Option<Cli> {
         ProviderKind::ClaudePlan => Some(Cli {
             var: "CLAUDE_CONFIG_DIR",
             default: ".claude",
-            login: "claude auth login",
+            program: "claude",
+            login_args: "auth login",
         }),
         ProviderKind::CodexPlan => Some(Cli {
             var: "CODEX_HOME",
             default: ".codex",
-            login: "codex login",
+            program: "codex",
+            login_args: "login",
         }),
         _ => None,
     }
@@ -148,16 +151,45 @@ pub fn target(account: &Account) -> Result<(Cli, PathBuf), String> {
         _ => false,
     };
     if !signed_in {
-        return Err(format!("No sign-in found. Run {} for this profile first.", cli.login));
+        return Err(format!("No sign-in found. Run {} {} for this profile first.", cli.program, cli.login_args));
     }
     Ok((cli, dir))
+}
+
+#[cfg(windows)]
+fn login_command(shell: &str, cli: &Cli, dir: &Path, home: &Path) -> std::process::Command {
+    let mut command = crate::windows_login::command(shell, cli.program, cli.login_args);
+    command.current_dir(dir).env(cli.var, dir);
+
+    // Quota can be running in the tray when Claude's installer updates PATH.
+    let bin = home.join(".local").join("bin");
+    if cli.program == "claude" && bin.join("claude.exe").is_file() {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        if let Ok(path) = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))) {
+            command.env("PATH", path);
+        }
+    }
+
+    // The tray app may not inherit VS Code's additions to PATH. Prefer a
+    // standalone CLI when available, with the installed extension as fallback.
+    if cli.program == "codex" {
+        if let Some(exe) = crate::codex_vscode::bundled_cli(&home.join(".vscode/extensions")) {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            if let Ok(path) = std::env::join_paths(std::env::split_paths(&path).chain(exe.parent().map(Path::to_owned))) {
+                command.env("PATH", path);
+            }
+        }
+    }
+
+    command
 }
 
 /// Only start a fixed login command, scoped to a fresh, app-generated folder.
 #[tauri::command]
 pub async fn new_profile(kind: ProviderKind) -> Result<String, String> {
     let cli = cli(kind).ok_or("This account doesn't support CLI profiles.")?;
-    let root = home()?.join(".quota-profiles");
+    let home = home()?;
+    let root = home.join(".quota-profiles");
     let dir = root.join(format!("{}-{}", &cli.default[1..], uuid::Uuid::new_v4().simple()));
     let path = path_string(&dir)?;
     let builder = &mut std::fs::DirBuilder::new();
@@ -170,20 +202,7 @@ pub async fn new_profile(kind: ProviderKind) -> Result<String, String> {
         .and_then(|_| builder.create(&dir))
         .map_err(|e| format!("Could not create the profile folder: {e}"))?;
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-        // cmd also resolves npm's .cmd shims. No path or form input goes into its command line.
-        std::process::Command::new("cmd.exe")
-            .args(["/d", "/c"])
-            .args(cli.login.split_whitespace())
-            .args(["||", "pause"])
-            .current_dir(&dir)
-            .env(cli.var, &dir)
-            .creation_flags(CREATE_NEW_CONSOLE)
-            .spawn()
-            .map_err(|e| format!("Could not open the sign-in window: {e}"))?;
-    }
+    crate::windows_login::launch(|shell| login_command(shell, &cli, &dir, &home)).await?;
     Ok(path)
 }
 
@@ -191,6 +210,42 @@ pub async fn new_profile(kind: ProviderKind) -> Result<String, String> {
 mod tests {
     use super::*;
     use ProviderKind::{ClaudePlan, CodexPlan, Copilot};
+
+    #[cfg(windows)]
+    #[test]
+    fn profile_login_finds_native_claude_even_with_a_stale_path() {
+        let home = std::env::temp_dir().join(format!("quota home {}", uuid::Uuid::new_v4()));
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("claude.exe"), []).unwrap();
+        let command = login_command("pwsh.exe", &cli(ClaudePlan).unwrap(), &home, &home);
+        let path = command.get_envs().find(|(key, _)| *key == "PATH").unwrap().1.unwrap();
+        assert_eq!(std::env::split_paths(path).next(), Some(bin));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn login_uses_npm_shims_and_keeps_profile_paths_out_of_the_script() {
+        let dir = std::env::temp_dir().join(format!("quota's test & {}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let cli = cli(CodexPlan).unwrap();
+        std::fs::write(dir.join("codex.ps1"), "throw 'wrong shim'").unwrap();
+        std::fs::write(dir.join("codex.cmd"), "@if \"%CODEX_HOME%\"==\"%CD%\" echo %*\r\n").unwrap();
+        let other = dir.join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("codex.cmd"), "@echo wrong CLI\r\n").unwrap();
+        let path = std::env::join_paths([&dir, &other]).unwrap();
+        for shell in ["powershell.exe", "cmd.exe"] {
+            let output = login_command(shell, &cli, &dir, &dir)
+                .env("PATH", &path)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{shell}: {output:?}");
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "login");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn card(kind: ProviderKind, folder: Option<&str>) -> Account {
         Account {

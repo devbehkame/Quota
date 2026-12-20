@@ -26,6 +26,7 @@ let view: AppView | null = null;
 const snaps = new Map<string, Snapshot>();
 const busy = new Set<string>();
 let switching: string | null = null;
+const openingCode = new Set<string>();
 let openMenuEl: HTMLElement | null = null;
 
 const root = document.getElementById("app")!;
@@ -199,6 +200,21 @@ function cliName(kind: ProviderKind) {
   return kind === "claude_plan" ? "Claude Code" : kind === "codex_plan" ? "Codex" : null;
 }
 
+async function openCodexVscode(a: Account, switched = false) {
+  if (openingCode.has(a.id)) return;
+  openingCode.add(a.id);
+  render();
+  try {
+    await api.openCodexVscode(a.id);
+    toast(`Opening a separate VS Code window for ${a.label}.`);
+  } catch (e) {
+    toast((switched ? `${a.label} selected for the CLI. ` : "") + errorText(e), "error");
+  } finally {
+    openingCode.delete(a.id);
+    render();
+  }
+}
+
 async function switchProfile(a: Account) {
   if (!view || switching) return;
   switching = a.id;
@@ -207,9 +223,15 @@ async function switchProfile(a: Account) {
     const accounts = await api.switchProfile(a.id);
     const updated = new Map(accounts.map((x) => [x.id, x]));
     view.accounts = view.accounts.map((x) => updated.get(x.id) ?? x);
-    toast(isWindows
-      ? `${a.label} selected. Start ${cliName(a.kind)} in a new terminal.`
-      : `${a.label} selected. Launch ${cliName(a.kind)} with the Quota shell function.`);
+    if (isWindows && a.kind === "codex_plan" && view.settings.openCodexVscode) {
+      await openCodexVscode(a, true);
+    } else if (isWindows && a.kind === "claude_plan" && view.settings.syncClaudeVscode) {
+      toast(`${a.label} selected. Start a new Claude chat in VS Code.`);
+    } else if (isWindows) {
+      toast(`${a.label} selected. Start ${cliName(a.kind)} in a new terminal.`);
+    } else {
+      toast(`${a.label} selected. Launch ${cliName(a.kind)} with the Quota shell function.`);
+    }
     void refreshOne(a.id);
   } catch (e) {
     toast(errorText(e), "error");
@@ -223,7 +245,9 @@ function profileControl(a: Account) {
   const cli = cliName(a.kind);
   if (!cli || a.hasSecret) return null;
   if (a.profileActive) {
-    return h("span", { class: "pill good profile-active", title: a.dataPath }, icon("check", 12), "Active");
+    const linked = isWindows && a.kind === "claude_plan" && view!.settings.syncClaudeVscode;
+    return h("span", { class: "pill good profile-active", title: `Selected folder for new sessions: ${a.dataPath}` },
+      icon("check", 12), linked ? "CLI + VS Code" : "CLI active");
   }
   return h("button", {
     class: "btn small profile-switch",
@@ -476,6 +500,15 @@ function card(a: Account): HTMLElement {
         { class: "link", onclick: () => refreshOne(a.id), disabled: isBusy },
         "Refresh",
       ),
+      isWindows && a.kind === "codex_plan"
+        ? h("button", {
+            class: "btn small codex-editor",
+            "aria-label": `Open ${a.label} in VS Code`,
+            title: "Open this Codex profile in its own VS Code window. Other windows and your CLI selection stay unchanged.",
+            disabled: switching !== null || openingCode.has(a.id),
+            onclick: () => openCodexVscode(a),
+          }, openingCode.has(a.id) ? "Opening…" : "VS Code")
+        : null,
       profileControl(a),
     ),
   );
@@ -1059,6 +1092,15 @@ async function openSettings() {
         settingRow("Auto-refresh", "How often to check all accounts.", interval),
         settingRow("Keep running in the tray", "Closing the window hides it to the system tray.", trayToggle),
         settingRow(isWindows ? "Start with Windows" : "Start at login", "Launch minimized to the tray when you sign in.", autostartToggle),
+        isWindows ? claudeVscodeSetting(s) : null,
+        isWindows ? settingRow(
+          "Open VS Code on Codex switch",
+          "Launch a separate VS Code instance for the selected account. Existing windows stay on their current accounts.",
+          toggle(s.openCodexVscode, (enabled) => {
+            s.openCodexVscode = enabled;
+            void save();
+          }),
+        ) : null,
         settingRow(
           "Split Claude usage by login",
           "If you switch Claude accounts with /login, \u201cOn this PC\u201d counts only what the signed-in account used. A switch is noticed at the next refresh.",
@@ -1092,6 +1134,29 @@ async function openSettings() {
       ),
     ),
   ]);
+}
+
+function claudeVscodeSetting(settings: Settings): HTMLElement {
+  const message = h("small", { class: "hint", role: "status" });
+  const control = toggle(settings.syncClaudeVscode, async (enabled) => {
+    input.disabled = true;
+    try {
+      view!.settings = await api.saveSettings({ ...settings, syncClaudeVscode: enabled });
+      settings.syncClaudeVscode = enabled;
+      message.textContent = enabled ? "Linked. Start a new Claude chat in VS Code." : "VS Code override removed.";
+      render();
+    } catch (e) {
+      input.checked = settings.syncClaudeVscode;
+      message.textContent = errorText(e);
+    } finally {
+      input.disabled = false;
+    }
+  });
+  const input = control.querySelector("input")!;
+  const row = settingRow("Sync Claude with VS Code",
+    "Set CLAUDE_CONFIG_DIR in VS Code user settings now and on each switch. Turning this off removes that override.", control);
+  row.firstElementChild!.append(message);
+  return row;
 }
 
 function updateText(u: UpdateStatus): string {
@@ -1167,6 +1232,33 @@ const MAX_SLOTS = 8;
 function widgetSettings(s: Settings, save: () => Promise<void>): HTMLElement {
   const accounts = view!.accounts;
   const slotRows = h("div", { class: "slot-rows" });
+  const local = (a: Account) => !!cliName(a.kind) && !a.hasSecret;
+  const active = new Map<string, Account>();
+  for (const a of accounts) {
+    if (local(a) && (a.profileActive || !active.has(a.kind))) active.set(a.kind, a);
+  }
+  const choices = [
+    ...Array.from(active.keys(), (kind) => ({
+      value: kind, label: kind === "claude_plan" ? "Active Claude" : "Active Codex",
+    })),
+    ...accounts.map((a) => ({ value: a.id, label: a.label })),
+  ];
+  const displayed = (slot: WidgetSlot) => {
+    const source = accounts.find((a) => a.id === slot.accountId);
+    if (!source || !local(source) || !slot.followActive) return source;
+    const current = active.get(source.kind);
+    return current?.profileActive ? current : source;
+  };
+  const suggest = (slots: WidgetSlot[]): WidgetSlot | undefined => {
+    const used = slots.map(displayed);
+    const unused = accounts.filter((a) => !used.includes(a));
+    // Prefer a different provider before suggesting a second profile of the same CLI.
+    const next = unused.find((a) => !local(a) || !used.some((b) => b && local(b) && b.kind === a.kind))
+      ?? unused[0] ?? accounts[0];
+    if (!next) return;
+    const followActive = local(next) && !slots.some((slot) => slot.followActive && displayed(slot)?.kind === next.kind);
+    return { accountId: next.id, followActive, meter: null };
+  };
 
   const setSlots = (slots: WidgetSlot[]) => {
     s.widget = { ...s.widget, slots: slots.filter((x) => !!x.accountId) };
@@ -1177,16 +1269,23 @@ function widgetSettings(s: Settings, save: () => Promise<void>): HTMLElement {
   const drawSlots = () => {
     const current = [...s.widget.slots];
     const rows = current.map((slot, i) => {
+      const account = displayed(slot);
       const acc = dropdown(
-        accounts.map((a) => ({ value: a.id, label: a.label })),
-        slot.accountId,
+        choices,
+        account && local(account) && slot.followActive ? account.kind : slot.accountId,
         (v) => {
-          current[i] = { accountId: v, meter: null };
+          const profile = active.get(v);
+          const selected = profile ?? accounts.find((a) => a.id === v);
+          if (!selected) return;
+          current[i] = {
+            accountId: selected.id, followActive: !!profile,
+            meter: selected.kind === account?.kind ? slot.meter : null,
+          };
           setSlots(current);
         },
         `Slot ${i + 1} account`,
       );
-      const labels = (snaps.get(slot.accountId)?.usage?.meters ?? []).map((m) => m.label);
+      const labels = (snaps.get(account?.id ?? slot.accountId)?.usage?.meters ?? []).map((m) => m.label);
       if (slot.meter && !labels.includes(slot.meter)) labels.push(slot.meter);
       const meter = dropdown(
         [{ value: "", label: "Tightest limit" }, ...labels.map((l) => ({ value: l, label: l }))],
@@ -1219,10 +1318,8 @@ function widgetSettings(s: Settings, save: () => Promise<void>): HTMLElement {
       "Add slot",
     );
     add.addEventListener("click", () => {
-      // Suggest the first account not shown yet.
-      const used = new Set(current.map((x) => x.accountId));
-      const next = accounts.find((a) => !used.has(a.id)) ?? accounts[0];
-      if (next) setSlots([...current, { accountId: next.id, meter: null }]);
+      const next = suggest(current);
+      if (next) setSlots([...current, next]);
     });
     slotRows.replaceChildren(
       ...rows,
@@ -1243,7 +1340,12 @@ function widgetSettings(s: Settings, save: () => Promise<void>): HTMLElement {
   const enabled = toggle(s.widget.enabled, (v) => {
     s.widget = { ...s.widget, enabled: v };
     if (v && s.widget.slots.length === 0) {
-      s.widget.slots = accounts.slice(0, 2).map((a) => ({ accountId: a.id, meter: null }));
+      const defaults: WidgetSlot[] = [];
+      for (let i = 0; i < Math.min(2, accounts.length); i++) {
+        const next = suggest(defaults);
+        if (next) defaults.push(next);
+      }
+      s.widget.slots = defaults;
     }
     slotRows.hidden = !v;
     drawSlots();
@@ -1261,7 +1363,7 @@ function widgetSettings(s: Settings, save: () => Promise<void>): HTMLElement {
       { class: "settings" },
       settingRow(
         "Show on the taskbar",
-        "Your chosen accounts next to the clock: icon and how much is left. Hover for details, drag to move, click to open Quota, right-click to open Quota or hide the widget.",
+        "Active Claude and Active Codex follow the Switch button. Choose a named account to keep a slot fixed.",
         enabled,
       ),
       slotRows,

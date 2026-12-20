@@ -159,8 +159,12 @@ function merge(s: Snapshot) {
   if (!cur || Date.parse(s.fetchedAt) >= Date.parse(cur.fetchedAt)) snaps.set(s.accountId, s);
 }
 
+let loadGeneration = 0;
 async function load() {
-  view = await invoke<WidgetView>("widget_state");
+  const generation = ++loadGeneration;
+  const next = await invoke<WidgetView>("widget_state");
+  if (generation !== loadGeneration) return;
+  view = next;
   for (const s of view.snapshots) merge(s);
   render();
 }

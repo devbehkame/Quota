@@ -91,6 +91,8 @@ export interface Settings {
   autoUpdate: boolean;
   /** "On this PC" for Claude counts only the signed-in account's replies. */
   splitClaudeLogins: boolean;
+  syncClaudeVscode: boolean;
+  openCodexVscode: boolean;
 }
 
 export interface UpdateStatus {
@@ -103,6 +105,7 @@ export interface UpdateStatus {
 
 export interface WidgetSlot {
   accountId: string;
+  followActive: boolean;
   /** Meter label to show; null = the tightest one. */
   meter: string | null;
 }
@@ -146,6 +149,7 @@ export const api = {
   getState: () => invoke<AppView>("get_state"),
   newProfile: (kind: ProviderKind) => invoke<string>("new_profile", { kind }),
   switchProfile: (id: string) => invoke<Account[]>("switch_profile", { id }),
+  openCodexVscode: (id: string) => invoke<void>("open_codex_vscode", { id }),
   addAccount: (input: AccountInput) => invoke<Account>("add_account", { input }),
   updateAccount: (id: string, input: AccountInput) => invoke<Account>("update_account", { id, input }),
   removeAccount: (id: string) => invoke<void>("remove_account", { id }),

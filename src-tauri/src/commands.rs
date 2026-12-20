@@ -42,12 +42,12 @@ impl AppState {
 #[serde(rename_all = "camelCase")]
 pub struct AccountView {
     #[serde(flatten)]
-    account: Account,
-    has_secret: bool,
-    profile_active: bool,
+    pub(crate) account: Account,
+    pub(crate) has_secret: bool,
+    pub(crate) profile_active: bool,
 }
 
-fn view(mut account: Account) -> AccountView {
+pub(crate) fn view(mut account: Account) -> AccountView {
     let has_secret = secrets::exists(&account.id);
     let mut profile_active = false;
     if let Some(cli) = profiles::cli(account.kind) {
@@ -173,7 +173,7 @@ pub async fn get_state(app: AppHandle) -> AppView {
 }
 
 #[tauri::command]
-pub fn add_account(state: State<'_, AppState>, input: AccountInput) -> Result<AccountView, String> {
+pub fn add_account(app: AppHandle, state: State<'_, AppState>, input: AccountInput) -> Result<AccountView, String> {
     let input = clean(input)?;
     if input.kind.requires_secret() && input.secret.is_none() {
         return Err("Paste an API key to add this account.".into());
@@ -198,11 +198,12 @@ pub fn add_account(state: State<'_, AppState>, input: AccountInput) -> Result<Ac
         return Err(e);
     }
     drop(cfg);
+    widget::notify(&app);
     Ok(view(account))
 }
 
 #[tauri::command]
-pub async fn switch_profile(state: State<'_, AppState>, id: String) -> Result<Vec<AccountView>, String> {
+pub async fn switch_profile(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<Vec<AccountView>, String> {
     let accounts = {
         let mut cfg = state.config.lock().unwrap();
         let mut next = cfg.clone();
@@ -220,10 +221,37 @@ pub async fn switch_profile(state: State<'_, AppState>, id: String) -> Result<Ve
             state.persist(&next)?;
             *cfg = next;
         }
-        cli.activate(&dir)?;
+        #[cfg(windows)]
+        let change = (kind == ProviderKind::ClaudePlan && cfg.settings.sync_claude_vscode)
+            .then(|| crate::vscode::Change::apply(Some(&dir)))
+            .transpose()?;
+        if let Err(e) = cli.activate(&dir) {
+            #[cfg(windows)]
+            if let Some(change) = change {
+                return Err(change.rollback(e));
+            }
+            return Err(e);
+        }
         cfg.accounts.clone()
     };
+    crate::hovercard::hide_now(&app);
+    widget::notify(&app);
     Ok(accounts.into_iter().map(view).collect())
+}
+
+#[tauri::command]
+pub async fn open_codex_vscode(app: AppHandle, id: String) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let account = app.state::<AppState>().account(&id)?;
+        let local = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+        crate::codex_vscode::open(account, &local)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, id);
+        Err("Codex profile windows are available on Windows.".into())
+    }
 }
 
 #[tauri::command]
@@ -273,10 +301,24 @@ pub async fn update_account(
 
 #[tauri::command]
 pub async fn remove_account(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
-    secrets::delete(&id)?;
     let settings = {
         let mut cfg = state.config.lock().unwrap();
+        // A following slot can still be showing another profile when its
+        // original account is removed. Keep a fallback of the same provider.
+        let fallback = cfg.accounts.iter().find(|a| a.id == id)
+            .filter(|a| profiles::cli(a.kind).is_some() && !secrets::exists(&id))
+            .and_then(|removed| cfg.accounts.iter()
+                .find(|a| a.id != id && a.kind == removed.kind && !secrets::exists(&a.id)))
+            .map(|a| a.id.clone());
+        secrets::delete(&id)?;
         cfg.accounts.retain(|a| a.id != id);
+        if let Some(fallback) = fallback {
+            for slot in &mut cfg.settings.widget.slots {
+                if slot.account_id == id && slot.follow_active == Some(true) {
+                    slot.account_id.clone_from(&fallback);
+                }
+            }
+        }
         cfg.settings.widget.slots.retain(|s| s.account_id != id);
         state.persist(&cfg)?;
         cfg.settings.clone()
@@ -337,9 +379,28 @@ pub async fn save_settings(app: AppHandle, state: State<'_, AppState>, settings:
         let known: Vec<String> = cfg.accounts.iter().map(|a| a.id.clone()).collect();
         let mut settings = settings.clone();
         settings.widget.slots.retain(|s| known.contains(&s.account_id));
+        #[cfg(windows)]
+        let change = if cfg.settings.sync_claude_vscode != settings.sync_claude_vscode {
+            let dir = if settings.sync_claude_vscode {
+                let account = cfg.accounts.iter()
+                    .filter(|a| a.kind == ProviderKind::ClaudePlan)
+                    .cloned().map(view).find(|a| a.profile_active)
+                    .ok_or("Select a Claude profile before linking VS Code.")?;
+                Some(profiles::target(&account.account)?.1)
+            } else {
+                None
+            };
+            Some(crate::vscode::Change::apply(dir.as_deref())?)
+        } else {
+            None
+        };
         let before = std::mem::replace(&mut cfg.settings, settings);
         if let Err(e) = state.persist(&cfg) {
             cfg.settings = before;
+            #[cfg(windows)]
+            if let Some(change) = change {
+                return Err(change.rollback(e));
+            }
             return Err(e);
         }
     }
@@ -375,7 +436,6 @@ pub async fn github_sign_in() -> Result<(), String> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
         let installed = std::process::Command::new("gh")
             .arg("--version")
             .creation_flags(CREATE_NO_WINDOW)
@@ -388,12 +448,10 @@ pub async fn github_sign_in() -> Result<(), String> {
                     .into(),
             );
         }
-        std::process::Command::new("gh")
-            .args(["auth", "login", "--web", "--hostname", "github.com", "--git-protocol", "https"])
-            .creation_flags(CREATE_NEW_CONSOLE)
-            .spawn()
-            .map_err(|e| format!("Could not start the GitHub sign-in: {e}"))?;
-        Ok(())
+        crate::windows_login::launch(|shell| {
+            crate::windows_login::command(shell, "gh", "auth login --web --hostname github.com --git-protocol https")
+        })
+        .await
     }
     #[cfg(not(windows))]
     {

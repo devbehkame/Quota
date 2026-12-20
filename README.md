@@ -50,14 +50,30 @@ To see your plan limits:
 
 ## Switch Claude Code and Codex profiles
 
+Windows sign-in windows for Claude, Codex and GitHub try PowerShell 7 first, then Windows PowerShell. If neither can run, Quota opens Command Prompt automatically. Canceling a sign-in ends that attempt.
+
 1. Add your usual **Claude plan** or **ChatGPT plan** account. Give it a name such as Personal.
 2. Open the card's **… → Add profile** menu. Name the next account, for example Work. Choose **New profile & sign in** on Windows, or enter the full path to an existing trusted CLI config folder. New folders live under `~/.quota-profiles/`.
 3. Complete the CLI's sign-in, click **Test connection**, then **Add account**. Each card continues to track its own folder.
-4. Click **Switch** on the desired card. **Active** marks the selected folder for that CLI. Claude and Codex switch independently. A Claude access token override is only for monitoring and cannot switch the CLI.
+4. Click **Switch** on the desired card. **CLI active** marks the selected folder for new sessions. Claude and Codex switch independently. A Claude access token override is only for monitoring and cannot switch the CLI.
 
 On Windows, Switch updates the current user's `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. Start the CLI in a fresh terminal from the Start menu. Already running terminals and editors can retain their old environment until fully restarted. Selecting the standard `~/.claude` or `~/.codex` folder clears that user override. If you already use a custom location, add it as a card before switching so you can return to it.
 
 Each folder has its own settings and history. Quota leaves the CLI's login files in place. Removing a card leaves its folder and the current selection unchanged. To return to the default, switch back to that card before removing a custom profile.
+
+### Claude Code in VS Code on Windows
+
+Select your Claude card and turn on **Settings → Sync Claude with VS Code**. Quota sets the `CLAUDE_CONFIG_DIR` entry in `claudeCode.environmentVariables` in the standard VS Code user settings file, `%APPDATA%\Code\User\settings.json`. It applies the current selection immediately and updates it on each Claude switch. Turning sync off removes this override.
+
+Start a **new Claude chat** after switching. Existing chats may continue on the previous account. The card badge indicates the selected configuration. Check the account in the extension before sending a message. This integration targets local VS Code with the default settings profile. It does not configure Codex, WSL, Remote SSH or VS Code Insiders.
+
+### Codex in VS Code on Windows
+
+Click **VS Code** on a ChatGPT card to open a window for that account. This leaves your CLI selection and existing windows alone. To launch that window automatically when you click **Switch**, turn on **Settings → Open VS Code on Codex switch**.
+
+The Codex extension reads `CODEX_HOME` from VS Code at startup. Quota starts local VS Code with that folder and a separate `--user-data-dir` for each Codex profile. Open your project in the new window. Editor settings and workspace history are separate. The installed extensions directory is shared. The first launch uses the card name in the window title. Existing windows, remote sessions and Codex Desktop keep their own state.
+
+Use the standard Windows installation of VS Code with the OpenAI Codex extension installed in the default profile. If the standalone Codex CLI isn't on PATH, **New profile & sign in** can use the CLI bundled with this extension.
 
 ### Linux shell setup
 
@@ -119,6 +135,7 @@ Until the signing secrets exist, builds still run and produce installers, but no
 - Auto-refresh (off, or every 1–60 min) runs in the background, so the tray and taskbar widget stay current even when the window is closed to the tray. There's also a refresh of anything older than a minute when you bring the window back. Ctrl+R / F5 refreshes now.
 - **Taskbar widget:** your chosen accounts sit on the taskbar next to the clock, each as its icon plus how much is left (e.g. `C 65%  G 88%`), coloured green, amber or red. In Settings → Taskbar widget, add as many slots as you like (up to 8) and pick an account for each, showing either its tightest limit or a specific gauge. The same account can appear twice (e.g. Claude's weekly limit). It sits in free taskbar space next to the clock and moves aside so it never covers your app buttons; if the taskbar is full, it floats just above the clock. Click it to open Quota, or drag it anywhere; "Dock to clock" puts it back. It hides while a full-screen app or game is in front, follows the taskbar's light or dark colour, and can also be toggled from the tray menu.
 - Drag any card to reorder the dashboard; the order is remembered.
+- **Active profiles** in Settings → Taskbar widget follow the **Switch** button. Pick **Active Claude** or **Active Codex** to keep the same gauge as you switch, or pick a named account to keep it fixed. Existing slots follow automatically unless they compare different accounts from the same provider or use a manual token.
 - **Hover card:** rest the pointer on a widget item to see that account's full card, with every limit, its reset time and notes, just like in the app.
 - Each card shows which account it is signed in as (email or GitHub username) for Claude, ChatGPT, Copilot and Antigravity, read from the same sign-in Quota already uses.
 - Tray icon: hover it to see each account's tightest limit; right-click it to refresh, toggle the taskbar widget, or quit.

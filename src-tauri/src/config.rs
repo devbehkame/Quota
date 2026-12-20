@@ -21,6 +21,9 @@ pub struct Settings {
     /// "On this PC" for Claude counts only replies made while that account was
     /// signed in, for people who switch accounts with `/login`.
     pub split_claude_logins: bool,
+    /// Also select the Claude Code extension's folder in VS Code user settings.
+    pub sync_claude_vscode: bool,
+    pub open_codex_vscode: bool,
 }
 
 impl Default for Settings {
@@ -33,6 +36,8 @@ impl Default for Settings {
             widget: WidgetSettings::default(),
             auto_update: true,
             split_claude_logins: true,
+            sync_claude_vscode: false,
+            open_codex_vscode: false,
         }
     }
 }
@@ -60,6 +65,9 @@ impl Default for WidgetSettings {
 #[serde(rename_all = "camelCase")]
 pub struct WidgetSlot {
     pub account_id: String,
+    /// Follow this account's CLI provider. Missing in pre-profile settings.
+    #[serde(default)]
+    pub follow_active: Option<bool>,
     /// Which gauge to show; `None` means the tightest one.
     #[serde(default)]
     pub meter: Option<String>,
@@ -94,12 +102,34 @@ pub struct Config {
     pub widget_position: Option<(i32, i32)>,
 }
 
+impl Config {
+    /// Preserve side-by-side comparisons in old layouts. Multiple gauges for
+    /// one profile should still move together.
+    fn migrate_widget_slots(&mut self) {
+        let slots = &mut self.settings.widget.slots;
+        for account in &self.accounts {
+            if !slots.iter().any(|s| s.account_id == account.id && s.follow_active.is_none()) {
+                continue;
+            }
+            let follow = crate::profiles::cli(account.kind).is_some()
+                && !self.accounts.iter().any(|other| {
+                    other.kind == account.kind && other.id != account.id
+                        && slots.iter().any(|s| s.account_id == other.id)
+                });
+            for slot in slots.iter_mut().filter(|s| s.account_id == account.id) {
+                slot.follow_active.get_or_insert(follow);
+            }
+        }
+    }
+}
+
 pub fn load(path: &Path) -> Config {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str::<Config>(&s).ok())
         .map(|mut c| {
             c.settings = c.settings.sanitized();
+            c.migrate_widget_slots();
             c
         })
         .unwrap_or_default()
@@ -114,4 +144,27 @@ pub fn save(path: &Path, config: &Config) -> Result<(), String> {
     let tmp: PathBuf = path.with_extension("json.tmp");
     std::fs::write(&tmp, json).map_err(|e| format!("Could not save settings: {e}"))?;
     std::fs::rename(&tmp, path).map_err(|e| format!("Could not save settings: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use usage_core::ProviderKind::{ClaudePlan, CodexPlan};
+
+    #[test]
+    fn legacy_gauges_follow_together_but_comparisons_stay_pinned() {
+        let mut config = Config::default();
+        for (id, kind) in [("c1", ClaudePlan), ("c2", ClaudePlan), ("x1", CodexPlan), ("x2", CodexPlan)] {
+            config.accounts.push(Account {
+                id: id.into(), kind, label: id.into(), monthly_budget: None, data_path: None,
+            });
+        }
+        config.settings.widget.slots = serde_json::from_str(r#"[
+            {"accountId":"c1","meter":"Session"}, {"accountId":"c1","meter":"Weekly"},
+            {"accountId":"x1"}, {"accountId":"x2"}, {"accountId":"c1","followActive":false}
+        ]"#).unwrap();
+        config.migrate_widget_slots();
+        let flags: Vec<_> = config.settings.widget.slots.iter().map(|s| s.follow_active.unwrap()).collect();
+        assert_eq!(flags, [true, true, false, false, false]);
+    }
 }

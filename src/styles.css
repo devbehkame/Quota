@@ -501,6 +501,16 @@ h1 {
   font-size: 12px;
 }
 
+.card-foot .codex-editor {
+  margin-left: 4px;
+  padding: 0 8px;
+}
+
+.codex-editor + .profile-switch,
+.codex-editor + .profile-active {
+  margin-left: 0;
+}
+
 .profile-label {
   justify-content: space-between;
   gap: 8px;

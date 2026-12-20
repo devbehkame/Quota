@@ -16,7 +16,8 @@ use tauri::{
 };
 use usage_core::{ProviderKind, Snapshot};
 
-use crate::commands::AppState;
+use crate::commands::{self, AccountView, AppState};
+use crate::config::WidgetSlot;
 use crate::tray;
 
 pub const LABEL: &str = "widget";
@@ -164,34 +165,47 @@ pub struct WidgetView {
     hover_card: bool,
 }
 
-/// What the widget should show: exactly the slots chosen in Settings.
+fn widget_items(accounts: &[usage_core::Account], slots: &[WidgetSlot], profiles: &[AccountView]) -> Vec<WidgetItem> {
+    slots.iter().filter_map(|slot| {
+        let source = accounts.iter().find(|a| a.id == slot.account_id)?;
+        let follow = slot.follow_active == Some(true)
+            && profiles.iter().any(|p| p.account.id == source.id && !p.has_secret);
+        let account = profiles.iter()
+            .find(|p| follow && p.account.kind == source.kind && p.profile_active)
+            .map_or(source, |p| &p.account);
+        Some(WidgetItem {
+            account_id: account.id.clone(),
+            kind: account.kind,
+            label: account.label.clone(),
+            meter: slot.meter.clone(),
+        })
+    }).collect()
+}
+
+/// Resolve the active folders on startup and on each successful switch.
 #[tauri::command]
-pub fn widget_state(app: AppHandle) -> WidgetView {
+pub async fn widget_state(app: AppHandle) -> WidgetView {
     let state = app.state::<AppState>();
-    let items: Vec<WidgetItem> = {
+    let (accounts, settings) = {
         let cfg = state.config.lock().unwrap();
-        let find = |id: &str| cfg.accounts.iter().find(|a| a.id == id);
-        let chosen: Vec<WidgetItem> = cfg
-            .settings
-            .widget
-            .slots
-            .iter()
-            .filter_map(|s| {
-                let a = find(&s.account_id)?;
-                Some(WidgetItem { account_id: a.id.clone(), kind: a.kind, label: a.label.clone(), meter: s.meter.clone() })
-            })
-            .collect();
-        chosen
+        (cfg.accounts.clone(), cfg.settings.widget.clone())
     };
+    let followed: Vec<_> = settings.slots.iter()
+        .filter(|slot| slot.follow_active == Some(true))
+        .filter_map(|slot| accounts.iter().find(|a| a.id == slot.account_id).map(|a| a.kind))
+        .collect();
+    let profiles: Vec<_> = accounts.iter()
+        .filter(|a| followed.contains(&a.kind) && crate::profiles::cli(a.kind).is_some())
+        .cloned().map(commands::view).collect();
+    let items = widget_items(&accounts, &settings.slots, &profiles);
     let snapshots = {
         let snaps = state.snapshots.lock().unwrap();
         items.iter().filter_map(|i| snaps.get(&i.account_id).cloned()).collect()
     };
-    let (weekly_bar, hover_card) = {
-        let w = &state.config.lock().unwrap().settings.widget;
-        (w.weekly_bar, w.hover_card)
-    };
-    WidgetView { items, snapshots, light_taskbar: light_taskbar(), weekly_bar, hover_card }
+    WidgetView {
+        items, snapshots, light_taskbar: light_taskbar(),
+        weekly_bar: settings.weekly_bar, hover_card: settings.hover_card,
+    }
 }
 
 #[tauri::command]
@@ -804,7 +818,54 @@ mod win {
 
 #[cfg(test)]
 mod tests {
-    use super::{dock_layout, TaskbarLayout};
+    use super::{dock_layout, widget_items, AccountView, TaskbarLayout, WidgetSlot};
+    use usage_core::{Account, ProviderKind};
+
+    fn profile(id: &str, kind: ProviderKind, active: bool) -> AccountView {
+        AccountView {
+            account: Account {
+                id: id.into(), kind, label: id.into(), monthly_budget: None, data_path: None,
+            },
+            has_secret: false,
+            profile_active: active,
+        }
+    }
+
+    fn slot(id: &str, meter: &str, follow: bool) -> WidgetSlot {
+        WidgetSlot { account_id: id.into(), meter: Some(meter.into()), follow_active: Some(follow) }
+    }
+
+    #[test]
+    fn switches_move_only_following_gauges_for_the_same_provider() {
+        use ProviderKind::{ClaudePlan, CodexPlan};
+        let mut profiles = [
+            profile("first", ClaudePlan, true), profile("second", ClaudePlan, false),
+            profile("home", CodexPlan, true), profile("work", CodexPlan, false),
+            profile("token", ClaudePlan, false),
+        ];
+        profiles[4].has_secret = true;
+        let mut accounts: Vec<_> = profiles.iter().map(|p| p.account.clone()).collect();
+        accounts.push(profile("other", ProviderKind::Copilot, false).account);
+        let slots = [
+            slot("home", "Weekly", true), slot("first", "Session", true),
+            slot("first", "Weekly", true), slot("first", "Session", false),
+            slot("token", "Session", true), slot("other", "Usage", true),
+        ];
+        profiles[0].profile_active = false;
+        profiles[1].profile_active = true;
+        let items = widget_items(&accounts, &slots, &profiles);
+        let ids = |items: &[super::WidgetItem]| items.iter().map(|i| i.account_id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&items), ["home", "second", "second", "first", "token", "other"]);
+        assert_eq!(items[1].label, "second");
+        assert!(items.iter().zip(&slots).all(|(item, slot)| item.meter == slot.meter));
+        profiles[2].profile_active = false;
+        profiles[3].profile_active = true;
+        let items = widget_items(&accounts, &slots, &profiles);
+        assert_eq!(ids(&items), ["work", "second", "second", "first", "token", "other"]);
+        // If the selected folder isn't tracked, use the slot's saved account.
+        profiles[1].profile_active = false;
+        assert_eq!(ids(&widget_items(&accounts, &slots, &profiles))[1], "first");
+    }
 
     fn layout(occupied: Vec<(i32, i32)>) -> TaskbarLayout {
         TaskbarLayout { bar: (0, 1032, 1920, 1080), tray: Some((1700, 1032, 1920, 1080)), occupied, at_top: false }

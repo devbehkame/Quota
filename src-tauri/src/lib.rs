@@ -1,4 +1,6 @@
 mod commands;
+#[cfg(windows)]
+mod codex_vscode;
 mod config;
 mod hovercard;
 mod profiles;
@@ -10,8 +12,12 @@ mod secrets;
 mod startup;
 mod tray;
 mod updater;
+#[cfg(windows)]
+mod vscode;
 mod weekly;
 mod widget;
+#[cfg(windows)]
+mod windows_login;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -86,6 +92,7 @@ pub fn run() {
             commands::get_state,
             commands::add_account,
             commands::switch_profile,
+            commands::open_codex_vscode,
             profiles::new_profile,
             commands::update_account,
             commands::remove_account,
