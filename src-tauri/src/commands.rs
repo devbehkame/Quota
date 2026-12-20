@@ -225,13 +225,13 @@ pub async fn switch_profile(app: AppHandle, state: State<'_, AppState>, id: Stri
         let change = (kind == ProviderKind::ClaudePlan && cfg.settings.sync_claude_vscode)
             .then(|| crate::vscode::Change::apply(Some(&dir)))
             .transpose()?;
-        if let Err(e) = cli.activate(&dir) {
-            #[cfg(windows)]
-            if let Some(change) = change {
-                return Err(change.rollback(e));
-            }
-            return Err(e);
-        }
+        #[cfg(windows)]
+        cli.activate(&dir).map_err(|error| match change {
+            Some(change) => change.rollback(error),
+            None => error,
+        })?;
+        #[cfg(not(windows))]
+        cli.activate(&dir)?;
         cfg.accounts.clone()
     };
     crate::hovercard::hide_now(&app);
