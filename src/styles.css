@@ -501,6 +501,22 @@ h1 {
   font-size: 12px;
 }
 
+.profile-label {
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.profile-switch,
+.profile-active {
+  margin-left: 6px;
+  gap: 4px;
+}
+
+.profile-active {
+  height: 24px;
+  padding: 0 9px;
+}
+
 /* Drag to reorder */
 .card.placeholder {
   background: transparent;
@@ -1585,6 +1601,8 @@ select.input option {
 }
 
 .test-result {
+  overflow-wrap: anywhere;
+  user-select: text;
   display: none;
   align-items: center;
   gap: 8px;

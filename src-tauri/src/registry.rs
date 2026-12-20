@@ -15,7 +15,7 @@ fn wide(s: &str) -> Vec<u16> {
 /// A REG_SZ value under HKEY_CURRENT_USER.
 pub fn get_string(key: &str, name: &str) -> Option<String> {
     let (key, name) = (wide(key), wide(name));
-    let mut buf = vec![0u16; 1024];
+    let mut buf = vec![0u16; 1025]; // 1024 characters and a terminating NUL
     let mut size = (buf.len() * 2) as u32;
     // SAFETY: `buf` is writable for `size` bytes; key and name are NUL-terminated.
     let status = unsafe {
@@ -54,10 +54,13 @@ pub fn set_string(key: &str, name: &str, value: &str) -> bool {
     status == ERROR_SUCCESS
 }
 
-pub fn delete_value(key: &str, name: &str) {
+pub fn delete_value(key: &str, name: &str) -> bool {
     let (key, name) = (wide(key), wide(name));
     // SAFETY: both strings are NUL-terminated; only this one value is removed.
     unsafe {
-        RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr());
+        matches!(
+            RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()),
+            ERROR_SUCCESS | windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND
+        )
     }
 }

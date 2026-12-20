@@ -27,7 +27,7 @@ export const PROVIDERS: ProviderInfo[] = [
     secret: "optional",
     secretLabel: "Access token override",
     secretPlaceholder: "Leave empty to use Claude Code's sign-in",
-    folder: { label: "Claude config folder", placeholder: "Default: %USERPROFILE%\\.claude" },
+    folder: { label: "Claude config folder", placeholder: "Default: ~/.claude" },
     help:
       "Uses the sign-in from Claude Code on this PC. Install Claude Code and run `claude` once. The token is only read, never changed, and is sent only to Anthropic.",
     link: { text: "Get Claude Code", url: "https://claude.com/product/claude-code" },
@@ -39,7 +39,7 @@ export const PROVIDERS: ProviderInfo[] = [
     color: "#10a37f",
     glyph: "G",
     secret: "none",
-    folder: { label: "Codex folder", placeholder: "Default: %USERPROFILE%\\.codex" },
+    folder: { label: "Codex folder", placeholder: "Default: ~/.codex" },
     help:
       "Uses the ChatGPT sign-in from the Codex CLI on this PC (run `codex login` once) to read live limits, the same ones Codex shows in /status. The sign-in is only read, never changed, and is sent only to chatgpt.com.",
     link: { text: "Get Codex CLI", url: "https://developers.openai.com/codex/cli" },

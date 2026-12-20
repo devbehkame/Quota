@@ -1,6 +1,7 @@
 mod commands;
 mod config;
 mod hovercard;
+mod profiles;
 mod refresh;
 #[cfg(windows)]
 mod registry;
@@ -84,6 +85,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_state,
             commands::add_account,
+            commands::switch_profile,
+            profiles::new_profile,
             commands::update_account,
             commands::remove_account,
             commands::reorder_accounts,

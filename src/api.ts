@@ -20,6 +20,7 @@ export interface Account {
   monthlyBudget: number | null;
   dataPath: string | null;
   hasSecret: boolean;
+  profileActive: boolean;
 }
 
 export interface Meter {
@@ -119,6 +120,7 @@ export interface AppView {
   accounts: Account[];
   settings: Settings;
   snapshots: Snapshot[];
+  detectedFolders: Partial<Record<ProviderKind, string>>;
   detected: {
     claude: boolean;
     codex: boolean;
@@ -142,6 +144,8 @@ export interface AccountInput {
 
 export const api = {
   getState: () => invoke<AppView>("get_state"),
+  newProfile: (kind: ProviderKind) => invoke<string>("new_profile", { kind }),
+  switchProfile: (id: string) => invoke<Account[]>("switch_profile", { id }),
   addAccount: (input: AccountInput) => invoke<Account>("add_account", { input }),
   updateAccount: (id: string, input: AccountInput) => invoke<Account>("update_account", { id, input }),
   removeAccount: (id: string) => invoke<void>("remove_account", { id }),

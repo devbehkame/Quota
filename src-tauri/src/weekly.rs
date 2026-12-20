@@ -58,6 +58,19 @@ impl Weeks {
         write_json(&self.path, tracks);
     }
 
+    pub fn forget_profile(&self, id: &str) {
+        let mut tracks = self.tracks.lock().unwrap();
+        for window in &WINDOWS {
+            tracks.remove(&format!("{id}{}", window.key));
+        }
+        self.save(&tracks);
+        drop(tracks);
+        let mut logins = self.logins.lock().unwrap();
+        if logins.remove(id).is_some() {
+            write_json(&self.logins_path, &*logins);
+        }
+    }
+
     /// Notes who is signed in to Claude Code for this account; returns the sign-ins seen.
     fn note_login(&self, account: &Account, email: &str, now: DateTime<Utc>) -> Vec<Login> {
         let mut all = self.logins.lock().unwrap();
@@ -157,5 +170,32 @@ pub async fn apply(app: &AppHandle, account: &Account, usage: &mut Usage) {
     // Show nothing when this PC hasn't used the tool in any of them.
     if out.iter().any(|c| weekly::units(c) > 0.0) {
         usage.tokens = out;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changing_folders_clears_only_that_cards_history() {
+        let dir = std::env::temp_dir().join(format!("quota-{}", uuid::Uuid::new_v4()));
+        let weeks = Weeks::load(dir.join("weekly.json"));
+        let now = Utc::now();
+        for id in ["work", "personal"] {
+            for w in WINDOWS {
+                let t = weekly::begin(None, 10.0, None, w.length, now);
+                weeks.tracks.lock().unwrap().insert(format!("{id}{}", w.key), t);
+            }
+            weeks.logins.lock().unwrap().insert(id.into(), vec![(now, format!("{id}@example.com"))]);
+        }
+        weeks.forget_profile("work");
+        let restored = Weeks::load(dir.join("weekly.json"));
+        let tracks = restored.tracks.lock().unwrap();
+        assert_eq!(tracks.len(), 2);
+        assert!(tracks.contains_key("personal") && tracks.contains_key("personal:session"));
+        let logins = restored.logins.lock().unwrap();
+        assert!(logins.contains_key("personal") && !logins.contains_key("work"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

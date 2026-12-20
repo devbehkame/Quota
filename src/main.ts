@@ -25,6 +25,7 @@ import { PROVIDERS, provider, type ProviderInfo } from "./providers";
 let view: AppView | null = null;
 const snaps = new Map<string, Snapshot>();
 const busy = new Set<string>();
+let switching: string | null = null;
 let openMenuEl: HTMLElement | null = null;
 
 const root = document.getElementById("app")!;
@@ -194,10 +195,51 @@ function startCardDrag(e: PointerEvent) {
   window.addEventListener("pointercancel", end);
 }
 
+function cliName(kind: ProviderKind) {
+  return kind === "claude_plan" ? "Claude Code" : kind === "codex_plan" ? "Codex" : null;
+}
+
+async function switchProfile(a: Account) {
+  if (!view || switching) return;
+  switching = a.id;
+  render();
+  try {
+    const accounts = await api.switchProfile(a.id);
+    const updated = new Map(accounts.map((x) => [x.id, x]));
+    view.accounts = view.accounts.map((x) => updated.get(x.id) ?? x);
+    toast(isWindows
+      ? `${a.label} selected. Start ${cliName(a.kind)} in a new terminal.`
+      : `${a.label} selected. Launch ${cliName(a.kind)} with the Quota shell function.`);
+    void refreshOne(a.id);
+  } catch (e) {
+    toast(errorText(e), "error");
+  } finally {
+    switching = null;
+    render();
+  }
+}
+
+function profileControl(a: Account) {
+  const cli = cliName(a.kind);
+  if (!cli || a.hasSecret) return null;
+  if (a.profileActive) {
+    return h("span", { class: "pill good profile-active", title: a.dataPath }, icon("check", 12), "Active");
+  }
+  return h("button", {
+    class: "btn small profile-switch",
+    disabled: switching !== null,
+    title: `Use ${a.dataPath} for new ${cli} sessions`,
+    "aria-label": `Switch ${cli} to ${a.label}`,
+    onclick: () => switchProfile(a),
+  }, switching === a.id ? "Switching…" : "Switch");
+}
+
 async function removeAccount(a: Account) {
   const ok = await confirmDialog(
     `Remove “${a.label}”?`,
-    `Its saved key will be deleted from ${keyStore}.`,
+    cliName(a.kind) && !a.hasSecret
+      ? `This removes the card. Your profile folder and sign-in will stay on disk.${a.profileActive ? " The CLI will keep using this profile." : ""}`
+      : `Its saved key will be deleted from ${keyStore}.`,
     "Remove",
   );
   if (!ok || !view) return;
@@ -317,7 +359,8 @@ function quickAdd(kind: ProviderKind, label: string, hint: string): HTMLElement 
       class: "quick-item",
       onclick: async () => {
         try {
-          const acc = await api.addAccount({ kind, label, monthlyBudget: null, dataPath: null, secret: null });
+          const dataPath = view!.detectedFolders[kind] ?? null;
+          const acc = await api.addAccount({ kind, label, monthlyBudget: null, dataPath, secret: null });
           view!.accounts.push(acc);
           render();
           void refreshOne(acc.id);
@@ -383,6 +426,7 @@ function card(a: Account): HTMLElement {
     openMenu(menuBtn, [
       { label: "Refresh", onClick: () => refreshOne(a.id) },
       { label: "Edit", onClick: () => openAccountDialog(a) },
+      ...(cliName(a.kind) ? [{ label: "Add profile", onClick: () => openAccountDialog(undefined, a.kind) }] : []),
       { label: "Move earlier", onClick: () => moveAccount(a.id, -1) },
       { label: "Move later", onClick: () => moveAccount(a.id, 1) },
       { label: "Remove", danger: true, onClick: () => removeAccount(a) },
@@ -432,6 +476,7 @@ function card(a: Account): HTMLElement {
         { class: "link", onclick: () => refreshOne(a.id), disabled: isBusy },
         "Refresh",
       ),
+      profileControl(a),
     ),
   );
 }
@@ -651,7 +696,7 @@ function confirmDialog(title: string, message: string, confirmText: string): Pro
   });
 }
 
-function openAccountDialog(existing?: Account) {
+function openAccountDialog(existing?: Account, addKind?: ProviderKind) {
   let d!: HTMLDialogElement;
   const container = h("div", { class: "modal-content" });
   d = modal([container]);
@@ -724,18 +769,39 @@ function openAccountDialog(existing?: Account) {
       placeholder: p.budget?.placeholder ?? "",
       value: existing?.monthlyBudget ?? "",
     });
+    const firstProfile = !view!.accounts.some((a) => a.kind === p.kind && !a.hasSecret);
+    const detected = p.kind === "claude_plan" ? view!.detected.claude : p.kind === "codex_plan" && view!.detected.codex;
     const folder = h("input", {
       class: "input mono",
       id: "f-folder",
       placeholder: p.folder?.placeholder ?? "",
-      value: existing?.dataPath ?? "",
+      value: existing?.dataPath ?? (firstProfile && detected ? view!.detectedFolders[p.kind] : "") ?? "",
       spellcheck: "false",
     });
 
     const result = h("div", { class: "test-result", "aria-live": "polite" });
     const advanced: HTMLElement[] = [];
     if (p.secret === "optional") advanced.push(secretField);
-    if (p.folder) advanced.push(field(p.folder.label, "f-folder", folder));
+    const cli = cliName(p.kind);
+    if (p.folder && !cli) advanced.push(field(p.folder.label, "f-folder", folder));
+
+    const createBtn = h("button", { class: "btn small", type: "button" },
+      icon("plus", 14), isWindows ? "New profile & sign in" : "New profile");
+    createBtn.addEventListener("click", async () => {
+      createBtn.disabled = saveBtn.disabled = testBtn.disabled = true;
+      try {
+        folder.value = await api.newProfile(p.kind);
+        const login = p.kind === "claude_plan" ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME";
+        const command = p.kind === "claude_plan" ? "claude auth login" : "codex login";
+        showResult(result, { ok: true, text: isWindows
+          ? "Complete sign-in in the new window, then test the connection."
+          : `Run env ${login}='${folder.value.replaceAll("'", "'\\''")}' ${command} in a terminal, then test the connection.` });
+      } catch (e) {
+        showResult(result, { ok: false, text: errorText(e) });
+      } finally {
+        createBtn.disabled = saveBtn.disabled = testBtn.disabled = false;
+      }
+    });
 
     const collect = (): AccountInput | null => {
       const b = budget.value.trim();
@@ -790,6 +856,15 @@ function openAccountDialog(existing?: Account) {
       ),
       p.kind === "copilot" ? githubSignIn(result) : null,
       field("Display name", "f-name", name),
+      cli && p.folder ? h("div", { class: "field" },
+        h("div", { class: "row profile-label" },
+          h("label", { for: "f-folder" }, p.folder.label),
+          !isEdit ? createBtn : null),
+        folder,
+        h("small", { class: "hint" }, isWindows
+          ? "Use a separate trusted folder per account. Switch changes the CLI config folder for new terminals on this Windows account."
+          : "Use a separate trusted folder per account. Switching requires the shell function in the README."),
+      ) : null,
       p.secret === "required" ? secretField : null,
       p.budget
         ? field(
@@ -814,8 +889,10 @@ function openAccountDialog(existing?: Account) {
       try {
         const acc = isEdit ? await api.updateAccount(existing.id, input) : await api.addAccount(input);
         secret.value = "";
-        if (isEdit) view!.accounts = view!.accounts.map((a) => (a.id === acc.id ? acc : a));
-        else view!.accounts.push(acc);
+        if (isEdit) {
+          if (existing.dataPath !== acc.dataPath) snaps.delete(acc.id);
+          view!.accounts = view!.accounts.map((a) => (a.id === acc.id ? acc : a));
+        } else view!.accounts.push(acc);
         d.close();
         render();
         toast(isEdit ? "Account updated" : `${acc.label} added`);
@@ -832,6 +909,7 @@ function openAccountDialog(existing?: Account) {
   };
 
   if (existing) showForm(provider(existing.kind));
+  else if (addKind) showForm(provider(addKind));
   else showPicker();
 }
 

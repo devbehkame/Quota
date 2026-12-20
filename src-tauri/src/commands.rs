@@ -10,7 +10,7 @@ use usage_core::{Account, LocalDetection, ProviderKind, Snapshot};
 use zeroize::Zeroizing;
 
 use crate::config::{self, Config, Settings};
-use crate::{refresh, secrets, tray, widget};
+use crate::{profiles, refresh, secrets, tray, widget};
 
 pub struct AppState {
     pub client: usage_core::HttpClient,
@@ -44,11 +44,31 @@ pub struct AccountView {
     #[serde(flatten)]
     account: Account,
     has_secret: bool,
+    profile_active: bool,
 }
 
-fn view(account: Account) -> AccountView {
+fn view(mut account: Account) -> AccountView {
     let has_secret = secrets::exists(&account.id);
-    AccountView { account, has_secret }
+    let mut profile_active = false;
+    if let Some(cli) = profiles::cli(account.kind) {
+        if account.data_path.is_none() {
+            account.data_path = cli.inherited().ok();
+        }
+        profile_active = !has_secret && account.data_path.as_deref().is_some_and(|p| cli.active(p));
+    }
+    AccountView { account, has_secret, profile_active }
+}
+
+fn check_profile(cfg: &Config, account: &Account) -> Result<(), String> {
+    let Some(cli) = profiles::cli(account.kind) else { return Ok(()) };
+    let Some(path) = account.data_path.as_deref() else { return Ok(()) };
+    for other in cfg.accounts.iter().filter(|a| a.kind == account.kind && a.id != account.id) {
+        let folder = other.data_path.clone().or_else(|| cli.inherited().ok());
+        if folder.as_deref().is_some_and(|p| profiles::same_folder(p, path)) && !secrets::exists(&other.id) {
+            return Err(format!("“{}” already tracks that folder. Choose another folder or create a new profile.", other.label));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -58,6 +78,7 @@ pub struct AppView {
     settings: Settings,
     snapshots: Vec<Snapshot>,
     detected: LocalDetection,
+    detected_folders: HashMap<ProviderKind, String>,
     version: String,
 }
 
@@ -112,7 +133,7 @@ fn clean(input: AccountInput) -> Result<CleanInput, String> {
     };
 
     let data_path = match input.data_path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-        None => None,
+        None => profiles::cli(input.kind).map(|cli| cli.default_path()).transpose()?,
         Some(_) if !input.kind.uses_local_folder() => None,
         Some(p) if p.len() > 1024 || !Path::new(p).is_absolute() => {
             return Err("Folder must be a full path, like C:\\Users\\you\\.claude".into())
@@ -143,6 +164,10 @@ pub async fn get_state(app: AppHandle) -> AppView {
         settings,
         snapshots,
         detected: usage_core::detect_local(),
+        detected_folders: [ProviderKind::ClaudePlan, ProviderKind::CodexPlan]
+            .into_iter()
+            .filter_map(|k| Some((k, profiles::cli(k)?.inherited().ok()?)))
+            .collect(),
         version: app.package_info().version.to_string(),
     }
 }
@@ -160,10 +185,12 @@ pub fn add_account(state: State<'_, AppState>, input: AccountInput) -> Result<Ac
         monthly_budget: input.monthly_budget,
         data_path: input.data_path,
     };
+    let mut cfg = state.config.lock().unwrap();
     if let Some(s) = &input.secret {
         secrets::set(&account.id, s)?;
+    } else {
+        check_profile(&cfg, &account)?;
     }
-    let mut cfg = state.config.lock().unwrap();
     cfg.accounts.push(account.clone());
     if let Err(e) = state.persist(&cfg) {
         cfg.accounts.pop();
@@ -175,31 +202,68 @@ pub fn add_account(state: State<'_, AppState>, input: AccountInput) -> Result<Ac
 }
 
 #[tauri::command]
-pub fn update_account(
+pub async fn switch_profile(state: State<'_, AppState>, id: String) -> Result<Vec<AccountView>, String> {
+    let accounts = {
+        let mut cfg = state.config.lock().unwrap();
+        let mut next = cfg.clone();
+        let idx = next.accounts.iter().position(|a| a.id == id).ok_or("That account no longer exists.")?;
+        let kind = next.accounts[idx].kind;
+        let cli = profiles::cli(kind).ok_or("This account doesn't support CLI profiles.")?;
+        if secrets::get(&id)?.is_some() {
+            return Err("Token overrides only affect Quota. Choose a CLI sign-in instead.".into());
+        }
+        if next.accounts.iter().any(|a| a.kind == kind && a.data_path.is_none()) {
+            profiles::pin(&mut next.accounts, kind, &cli.inherited()?);
+        }
+        let (cli, dir) = profiles::target(&next.accounts[idx])?;
+        if next.accounts != cfg.accounts {
+            state.persist(&next)?;
+            *cfg = next;
+        }
+        cli.activate(&dir)?;
+        cfg.accounts.clone()
+    };
+    Ok(accounts.into_iter().map(view).collect())
+}
+
+#[tauri::command]
+pub async fn update_account(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
     input: AccountInput,
 ) -> Result<AccountView, String> {
     let input = clean(input)?;
+    // A refresh for the old folder must finish before its cached state is discarded.
+    let lock = state.locks.lock().unwrap().entry(id.clone()).or_default().clone();
+    let _guard = lock.lock().await;
     let mut cfg = state.config.lock().unwrap();
     let idx = cfg.accounts.iter().position(|a| a.id == id).ok_or("That account no longer exists.")?;
     if cfg.accounts[idx].kind != input.kind {
         return Err("The provider of an existing account can't be changed.".into());
     }
     let before = cfg.accounts[idx].clone();
-    {
-        let a = &mut cfg.accounts[idx];
-        a.label = input.label;
-        a.monthly_budget = input.monthly_budget;
-        a.data_path = input.data_path;
+    let mut account = before.clone();
+    account.label = input.label;
+    account.monthly_budget = input.monthly_budget;
+    account.data_path = input.data_path;
+    let changed_folder = profiles::cli(account.kind).is_some_and(|cli| {
+        let old = before.data_path.clone().or_else(|| cli.inherited().ok());
+        old != account.data_path
+    });
+    if changed_folder && input.secret.is_none() && !secrets::exists(&id) {
+        check_profile(&cfg, &account)?;
     }
+    cfg.accounts[idx] = account.clone();
     if let Err(e) = state.persist(&cfg) {
         cfg.accounts[idx] = before;
         return Err(e);
     }
-    let account = cfg.accounts[idx].clone();
     drop(cfg);
+    if changed_folder {
+        state.snapshots.lock().unwrap().remove(&id);
+        app.state::<crate::weekly::Weeks>().forget_profile(&id);
+    }
     if let Some(s) = &input.secret {
         secrets::set(&account.id, s)?;
     }

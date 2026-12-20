@@ -59,7 +59,10 @@ fn parse_credentials(raw: &str) -> Result<Credentials, UsageError> {
 fn account_email(over: Option<&str>) -> Option<String> {
     let dir = super::config_dir(over, "CLAUDE_CONFIG_DIR", ".claude")?;
     let mut files = vec![dir.join(".claude.json")];
-    files.extend(dir.parent().map(|p| p.join(".claude.json")));
+    // A sibling profile must never inherit the default account's identity.
+    if let Some(home) = dirs::home_dir().filter(|h| dir == h.join(".claude")) {
+        files.push(home.join(".claude.json"));
+    }
     files.iter().find_map(|f| parse_account_email(&std::fs::read_to_string(f).ok()?))
 }
 
@@ -283,6 +286,19 @@ mod tests {
         assert!(c.expires_at.is_some());
         assert_eq!(plan_name(Some("pro"), None).as_deref(), Some("Pro"));
         assert!(parse_credentials("{}").is_err());
+    }
+
+    #[test]
+    fn custom_profile_does_not_borrow_parent_email() {
+        let root = std::env::temp_dir().join(format!("quota-email-{}", std::process::id()));
+        let profile = root.join("work");
+        std::fs::create_dir_all(&profile).unwrap();
+        let raw = r#"{"oauthAccount":{"emailAddress":"work@example.com"}}"#;
+        std::fs::write(root.join(".claude.json"), raw).unwrap();
+        assert_eq!(account_email(profile.to_str()), None);
+        std::fs::write(profile.join(".claude.json"), raw).unwrap();
+        assert_eq!(account_email(profile.to_str()).as_deref(), Some("work@example.com"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

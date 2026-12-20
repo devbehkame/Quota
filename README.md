@@ -48,6 +48,40 @@ To see your plan limits:
 - **Copilot in VS Code:** VS Code keeps its GitHub sign-in in its own protected storage, which Quota deliberately doesn't read. In the Copilot account, click **Sign in with GitHub** once. This opens GitHub's official CLI sign-in; use the same GitHub account as VS Code. Copilot in JetBrains, Visual Studio or Vim is picked up automatically.
 - **Antigravity:** the app or editor extension is read while it's open. With the Antigravity CLI (`agy`), Quota runs its own usage report (`agy -p /usage --output-format json`), at most every 5 minutes; just make sure you've signed in to `agy` once.
 
+## Switch Claude Code and Codex profiles
+
+1. Add your usual **Claude plan** or **ChatGPT plan** account. Give it a name such as Personal.
+2. Open the card's **… → Add profile** menu. Name the next account, for example Work. Choose **New profile & sign in** on Windows, or enter the full path to an existing trusted CLI config folder. New folders live under `~/.quota-profiles/`.
+3. Complete the CLI's sign-in, click **Test connection**, then **Add account**. Each card continues to track its own folder.
+4. Click **Switch** on the desired card. **Active** marks the selected folder for that CLI. Claude and Codex switch independently. A Claude access token override is only for monitoring and cannot switch the CLI.
+
+On Windows, Switch updates the current user's `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. Start the CLI in a fresh terminal from the Start menu. Already running terminals and editors can retain their old environment until fully restarted. Selecting the standard `~/.claude` or `~/.codex` folder clears that user override. If you already use a custom location, add it as a card before switching so you can return to it.
+
+Each folder has its own settings and history. Quota leaves the CLI's login files in place. Removing a card leaves its folder and the current selection unchanged. To return to the default, switch back to that card before removing a custom profile.
+
+### Linux shell setup
+
+Choose **New profile** and run the sign-in command shown in the form. To make Switch apply to subsequent CLI launches, add these functions once to `~/.bashrc` or `~/.zshrc` and open a new shell. They read a plain path from Quota on every launch.
+
+```sh
+claude() (
+  file="$HOME/.quota-profiles/CLAUDE_CONFIG_DIR"
+  if [ -f "$file" ]; then
+    CLAUDE_CONFIG_DIR=$(cat "$file") || exit 1
+    export CLAUDE_CONFIG_DIR
+  fi
+  command claude "$@"
+)
+codex() (
+  file="$HOME/.quota-profiles/CODEX_HOME"
+  if [ -f "$file" ]; then
+    CODEX_HOME=$(cat "$file") || exit 1
+    export CODEX_HOME
+  fi
+  command codex "$@"
+)
+```
+
 ## Automatic updates
 
 Every push to the default branch builds a new version (`0.1.<build number>`), signs it and publishes it as a GitHub Release. The app checks every 5 minutes and updates itself silently: there's no prompt or installer window. If you're using the Quota window at that moment, it waits (up to an hour) until you're done, then installs and restarts. If it was in the tray, it restarts in the tray. Updates are always on; Settings → Updates shows the status and has a **Check now** button. An update is only installed if its signature matches the public key built into the app.
