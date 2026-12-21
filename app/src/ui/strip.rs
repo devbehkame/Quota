@@ -24,6 +24,9 @@ use crate::app::{AppHandle, Event};
 use crate::widget::{self, WidgetItem, WidgetView};
 
 const HIDE_DELAY: Duration = Duration::from_millis(250);
+/// How often the open card checks where the pointer is.
+#[cfg(windows)]
+const WATCH_EVERY: Duration = Duration::from_millis(100);
 /// Room around the card for its shadow.
 const CARD_MARGIN: f32 = 10.;
 
@@ -423,6 +426,9 @@ pub struct Widget {
     over_strip: bool,
     over_card: bool,
     hide: Option<Task<()>>,
+    /// Closes the card once the pointer is really gone, even if "left" was never heard.
+    #[cfg(windows)]
+    watch: Option<Task<()>>,
 }
 
 fn options(bounds: Bounds<Pixels>, show: bool) -> WindowOptions {
@@ -495,6 +501,8 @@ impl Widget {
             over_strip: false,
             over_card: false,
             hide: None,
+            #[cfg(windows)]
+            watch: None,
         }
     }
 
@@ -728,6 +736,7 @@ impl Widget {
         let size = ((size.0 * scale).round() as i32, (size.1 * scale).round() as i32);
         let hovered = self.over_strip || self.over_card;
         let (strip, card) = (strip.hwnd, card.hwnd);
+        self.watch_card(strip, card, cx);
         native(cx, move || {
             // A refresh redraws the card too; it must only appear if the pointer is
             // really there (a missed "pointer left" would otherwise pop it up on
@@ -742,9 +751,40 @@ impl Widget {
         });
     }
 
+    /// Neither window takes focus, so a click elsewhere never reaches them, and
+    /// Windows can drop "pointer left" (after a press, or a quick exit). Then the
+    /// card would stay up for good. While it's open, also look at where the
+    /// pointer really is, and close it once it has been off both windows.
+    fn watch_card(&mut self, strip: isize, card: isize, cx: &mut App) {
+        if self.watch.is_some() {
+            return;
+        }
+        self.watch = Some(cx.spawn(async move |cx| {
+            let mut away = Duration::ZERO;
+            loop {
+                cx.background_executor().timer(WATCH_EVERY).await;
+                if widget::win::pointer_over(&[strip as _, card as _]) {
+                    away = Duration::ZERO;
+                    continue;
+                }
+                away += WATCH_EVERY;
+                if away > HIDE_DELAY {
+                    cx.update(|cx| {
+                        Shell::now(cx, |shell, cx| {
+                            shell.widget.over_strip = false;
+                            shell.widget.hide_card(cx);
+                        });
+                    });
+                    return;
+                }
+            }
+        }));
+    }
+
     pub fn hide_card(&mut self, cx: &mut App) {
         self.over_card = false;
         self.hide = None;
+        self.watch = None;
         self.target = None;
         if let Some(card) = &self.card_pane {
             let hwnd = card.hwnd;
