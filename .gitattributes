@@ -1,2 +1,5 @@
 # Signed test fixtures must keep their exact bytes on every checkout.
 app/tests/update/** binary
+
+# Shell scripts run on Linux runners: keep LF endings.
+*.sh text eol=lf
