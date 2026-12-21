@@ -4,17 +4,17 @@
 //! uninstaller silently. Settings and saved keys are tied to the app identifier,
 //! which didn't change, and a silent uninstall never deletes app data.
 
-use tauri::AppHandle;
+use crate::app::AppHandle;
 
 #[cfg(windows)]
 pub fn spawn(app: AppHandle) {
     if cfg!(debug_assertions) {
         return;
     }
-    tauri::async_runtime::spawn(async move {
+    app.spawn(async move {
         // Let the installer that just started us finish first.
         tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-        let _ = tauri::async_runtime::spawn_blocking(move || remove_old_install(&app)).await;
+        let _ = tokio::task::spawn_blocking(remove_old_install).await;
     });
 }
 
@@ -25,16 +25,15 @@ pub fn spawn(_app: AppHandle) {}
 const OLD_NAME: &str = "UsageCheck";
 
 #[cfg(windows)]
-fn remove_old_install(app: &AppHandle) {
+fn remove_old_install() {
     use std::os::windows::process::CommandExt;
     use std::path::PathBuf;
-    use tauri_plugin_autostart::ManagerExt;
 
     use crate::registry as reg;
     use crate::startup::RUN_KEY;
 
     if reg::get_string(RUN_KEY, OLD_NAME).is_some() {
-        let _ = app.autolaunch().enable();
+        let _ = crate::startup::set_enabled(true);
         reg::delete_value(RUN_KEY, OLD_NAME);
     }
 

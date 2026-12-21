@@ -14,7 +14,7 @@ use std::sync::Mutex;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
-use tauri::{AppHandle, Manager};
+use crate::app::AppHandle;
 use usage_core::providers::claude_plan::credentials_path;
 use usage_core::providers::tokens::{self, Login};
 use usage_core::weekly::{self, Track};
@@ -116,7 +116,7 @@ pub async fn apply(app: &AppHandle, account: &Account, usage: &mut Usage) {
         return;
     }
     let now = Utc::now();
-    let weeks = app.state::<Weeks>();
+    let weeks = &app.weeks;
 
     // Decide where each window starts (this notices early resets), then count
     // this PC's tokens for all of them in one pass over the logs. Only windows
@@ -142,10 +142,10 @@ pub async fn apply(app: &AppHandle, account: &Account, usage: &mut Usage) {
         (ProviderKind::ClaudePlan, Some(email)) => Some((weeks.note_login(account, email, now), email.to_owned())),
         _ => None,
     };
-    let split = app.state::<crate::commands::AppState>().config.lock().unwrap().settings.split_claude_logins;
+    let split = app.state.config.lock().unwrap().settings.split_claude_logins;
     let only = only.filter(|_| split);
     let acc = account.clone();
-    let Some(counts) = tauri::async_runtime::spawn_blocking(move || {
+    let Some(counts) = tokio::task::spawn_blocking(move || {
         tokens::for_account(&acc, &sinces, &|ts| only.as_ref().is_none_or(|(l, e)| tokens::made_by(l, e, ts)))
     })
     .await

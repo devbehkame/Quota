@@ -1,94 +1,194 @@
-use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager};
+//! The tray icon and the menu it shares with the taskbar widget.
+
 use usage_core::Unit;
 
-use crate::commands::AppState;
+use crate::app::{AppHandle, Event};
 
-const TRAY_ID: &str = "main";
+#[cfg(target_os = "linux")]
+pub use linux::Tray;
+#[cfg(windows)]
+pub use win::{widget_menu, Tray};
 
-/// The tray's "Taskbar widget" check, kept so other on/off switches can update it.
-pub struct WidgetCheck(CheckMenuItem<tauri::Wry>);
+/// Menu ids, the same in the tray's and the widget's menu.
+const SHOW: &str = "show";
+const REFRESH: &str = "refresh";
+const WIDGET: &str = "widget";
+const QUIT: &str = "quit";
 
-/// Matches the tray's checkmark to whether the widget is on.
-pub fn set_widget_checked(app: &AppHandle, on: bool) {
-    if let Some(c) = app.try_state::<WidgetCheck>() {
-        let _ = c.0.set_checked(on);
+fn on_menu(app: &AppHandle, id: &str) {
+    match id {
+        SHOW => app.emit(Event::ShowMain),
+        REFRESH => {
+            app.spawn(crate::commands::refresh_all(app.clone()));
+        }
+        WIDGET => toggle_widget(app),
+        QUIT => app.emit(Event::Quit),
+        _ => {}
     }
 }
 
-pub fn create(app: &AppHandle) -> tauri::Result<()> {
-    let show = MenuItem::with_id(app, "show", "Open Quota", true, None::<&str>)?;
-    let refresh = MenuItem::with_id(app, "refresh", "Refresh all", true, None::<&str>)?;
-    let widget_on = app.state::<AppState>().config.lock().unwrap().settings.widget.enabled;
-    let widget = CheckMenuItem::with_id(app, "widget", "Taskbar widget", true, widget_on, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let sep = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&show, &refresh, &widget, &sep, &quit])?;
-    app.manage(WidgetCheck(widget.clone()));
-
-    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
-        .tooltip("Quota")
-        .menu(&menu)
-        .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| match event.id.as_ref() {
-            "show" => show_main(app),
-            "refresh" => {
-                let app = app.clone();
-                tauri::async_runtime::spawn(async move { crate::refresh::refresh_all(&app, crate::refresh::Trigger::Manual).await });
-            }
-            "widget" => toggle_widget(app),
-            "quit" => app.exit(0),
-            _ => {}
-        })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
-                toggle_main(tray.app_handle());
-            }
-        });
-    if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
-    }
-    builder.build(app)?;
-    Ok(())
-}
-
-fn toggle_widget(app: &AppHandle) {
-    let state = app.state::<AppState>();
+pub fn toggle_widget(app: &AppHandle) {
     let settings = {
-        let mut cfg = state.config.lock().unwrap();
+        let mut cfg = app.state.config.lock().unwrap();
         cfg.settings.widget.enabled = !cfg.settings.widget.enabled;
-        let _ = state.persist(&cfg);
+        let _ = app.state.persist(&cfg);
         cfg.settings.clone()
     };
-    let _ = app.emit("settings-changed", &settings);
-    crate::widget::sync(app);
+    app.emit(Event::Settings(settings));
+    app.emit(Event::WidgetSync);
 }
 
-pub fn show_main(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.unminimize();
-        let _ = w.show();
-        let _ = w.set_focus();
+#[cfg(windows)]
+mod win {
+    use tray_icon::menu::{CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+    use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+    use super::{on_menu, AppHandle, Event, QUIT, REFRESH, SHOW, WIDGET};
+
+    pub struct Tray {
+        icon: TrayIcon,
+        widget: CheckMenuItem,
+    }
+
+    type Error = Box<dyn std::error::Error>;
+
+    impl Tray {
+        /// Call on the main thread: its message loop delivers the clicks.
+        pub fn new(app: &AppHandle, widget_on: bool) -> Result<Self, Error> {
+            let widget = CheckMenuItem::with_id(WIDGET, "Taskbar widget", true, widget_on, None);
+            let menu = Menu::with_items(&[
+                &MenuItem::with_id(SHOW, "Open Quota", true, None),
+                &MenuItem::with_id(REFRESH, "Refresh all", true, None),
+                &widget,
+                &PredefinedMenuItem::separator(),
+                &MenuItem::with_id(QUIT, "Quit", true, None),
+            ])?;
+            let handle = app.clone();
+            MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e| on_menu(&handle, e.id.as_ref()))));
+            let handle = app.clone();
+            TrayIconEvent::set_event_handler(Some(move |e| {
+                if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+                    handle.emit(Event::ToggleMain);
+                }
+            }));
+            let icon = TrayIconBuilder::new()
+                .with_tooltip("Quota")
+                .with_menu(Box::new(menu))
+                .with_menu_on_left_click(false)
+                .with_icon(Icon::from_resource(1, None)?)
+                .build()?;
+            Ok(Tray { icon, widget })
+        }
+
+        pub fn set_tooltip(&self, text: &str) {
+            let _ = self.icon.set_tooltip(Some(text));
+        }
+
+        /// Matches the menu's checkmark to whether the widget is on.
+        pub fn set_widget_checked(&self, on: bool) {
+            self.widget.set_checked(on);
+        }
+    }
+
+    /// Right-click on the widget: "Open app" and "Hide widget". Blocks until the
+    /// menu closes, so never call it while the interface is being updated.
+    pub fn widget_menu(hwnd: isize) {
+        let items = Menu::with_items(&[
+            &MenuItem::with_id(SHOW, "Open app", true, None),
+            &MenuItem::with_id(WIDGET, "Hide widget", true, None),
+        ]);
+        if let Ok(menu) = items {
+            // SAFETY: `hwnd` is the live widget window, on this thread.
+            unsafe { menu.show_context_menu_for_hwnd(hwnd, None) };
+        }
     }
 }
 
-fn toggle_main(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
-        if w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false) {
-            let _ = w.hide();
-        } else {
-            show_main(app);
+/// The StatusNotifierItem tray (KDE, and GNOME with its AppIndicator extension).
+#[cfg(target_os = "linux")]
+mod linux {
+    use ksni::blocking::{Handle, TrayMethods};
+    use ksni::menu::{CheckmarkItem, MenuItem, StandardItem};
+
+    use super::{on_menu, toggle_widget, AppHandle, Event, QUIT, REFRESH, SHOW};
+
+    struct Item {
+        app: AppHandle,
+        tooltip: String,
+        widget_on: bool,
+        icon: ksni::Icon,
+    }
+
+    fn entry(label: &str, id: &'static str) -> MenuItem<Item> {
+        StandardItem {
+            label: label.into(),
+            activate: Box::new(move |item: &mut Item| on_menu(&item.app, id)),
+            ..Default::default()
+        }
+        .into()
+    }
+
+    impl ksni::Tray for Item {
+        fn id(&self) -> String {
+            crate::app::ID.into()
+        }
+        fn title(&self) -> String {
+            "Quota".into()
+        }
+        fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+            vec![self.icon.clone()]
+        }
+        fn tool_tip(&self) -> ksni::ToolTip {
+            ksni::ToolTip { title: "Quota".into(), description: self.tooltip.clone(), ..Default::default() }
+        }
+        fn activate(&mut self, _x: i32, _y: i32) {
+            self.app.emit(Event::ToggleMain);
+        }
+        fn menu(&self) -> Vec<MenuItem<Self>> {
+            vec![
+                entry("Open Quota", SHOW),
+                entry("Refresh all", REFRESH),
+                CheckmarkItem {
+                    label: "Taskbar widget".into(),
+                    checked: self.widget_on,
+                    activate: Box::new(|item: &mut Item| toggle_widget(&item.app)),
+                    ..Default::default()
+                }
+                .into(),
+                MenuItem::Separator,
+                entry("Quit", QUIT),
+            ]
+        }
+    }
+
+    pub struct Tray(Handle<Item>);
+
+    impl Tray {
+        pub fn new(app: &AppHandle, widget_on: bool) -> Result<Self, Box<dyn std::error::Error>> {
+            let image = image::load_from_memory(include_bytes!("../icons/32x32.png"))?.to_rgba8();
+            let (width, height) = (image.width() as i32, image.height() as i32);
+            let mut data = image.into_raw();
+            // The protocol wants ARGB in network byte order.
+            data.as_chunks_mut::<4>().0.iter_mut().for_each(|px| px.rotate_right(1));
+            let icon = ksni::Icon { width, height, data };
+            Ok(Tray(Item { app: app.clone(), tooltip: "Quota".into(), widget_on, icon }.spawn()?))
+        }
+
+        pub fn set_tooltip(&self, text: &str) {
+            self.0.update(|item| item.tooltip = text.into());
+        }
+
+        pub fn set_widget_checked(&self, on: bool) {
+            self.0.update(|item| item.widget_on = on);
         }
     }
 }
 
 /// Shows the tightest limit of each account when hovering the tray icon.
 pub fn update_tooltip(app: &AppHandle) {
-    let state = app.state::<AppState>();
     let lines: Vec<String> = {
-        let cfg = state.config.lock().unwrap();
-        let snaps = state.snapshots.lock().unwrap();
+        let cfg = app.state.config.lock().unwrap();
+        let snaps = app.state.snapshots.lock().unwrap();
         cfg.accounts
             .iter()
             .filter_map(|a| {
@@ -120,7 +220,5 @@ pub fn update_tooltip(app: &AppHandle) {
     if text.chars().count() > 120 {
         text = text.chars().take(117).collect::<String>() + "…";
     }
-    if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let _ = tray.set_tooltip(Some(text));
-    }
+    app.emit(Event::Tooltip(text));
 }

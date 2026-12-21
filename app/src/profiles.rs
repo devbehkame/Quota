@@ -185,7 +185,6 @@ fn login_command(shell: &str, cli: &Cli, dir: &Path, home: &Path) -> std::proces
 }
 
 /// Only start a fixed login command, scoped to a fresh, app-generated folder.
-#[tauri::command]
 pub async fn new_profile(kind: ProviderKind) -> Result<String, String> {
     let cli = cli(kind).ok_or("This account doesn't support CLI profiles.")?;
     let home = home()?;

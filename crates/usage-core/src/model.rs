@@ -162,7 +162,7 @@ pub struct Usage {
 }
 
 /// Which limit window a [`TokenUsage`] covers.
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum Period {
     /// The 5-hour session limit.

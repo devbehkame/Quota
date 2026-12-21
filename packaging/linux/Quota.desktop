@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Quota
+Comment=See how much AI usage you have left
+Exec=Quota
+Icon=Quota
+Categories=Utility;
+StartupWMClass=quota
+Terminal=false

@@ -112,7 +112,7 @@ mod tests {
 
     #[test]
     fn unavailable_executables_fail_the_check() {
-        tauri::async_runtime::block_on(async {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             assert!(!powershell_available("quota-nonexistent-powershell.exe").await);
             assert!(!powershell_available("where.exe").await);
         });

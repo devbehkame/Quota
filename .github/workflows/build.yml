@@ -14,26 +14,27 @@ concurrency:
   # Never cancel a release half-way; other branches only need their latest build.
   cancel-in-progress: ${{ github.ref_name != github.event.repository.default_branch }}
 
+env:
+  LINUX_PACKAGES: pkg-config cmake clang libdbus-1-dev libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev
+
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
       - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libdbus-1-dev
-      - run: npm ci
-      - name: Type-check and build UI
-        run: npm run build
+          sudo apt-get install -y $LINUX_PACKAGES
       - name: Unit tests
         run: cargo test --workspace
       - name: Clippy
@@ -50,42 +51,50 @@ jobs:
       RELEASE: ${{ github.event_name == 'push' && github.ref_name == github.event.repository.default_branch }}
       # Publish to another (public) repository by setting the RELEASE_REPO variable.
       RELEASE_REPO: ${{ vars.RELEASE_REPO || github.repository }}
-      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
       - name: Set version
         id: version
-        run: node scripts/ci-version.mjs
-      - name: Build installers
-        run: npx tauri build --config src-tauri/tauri.ci.json
-      - name: Upload installers
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: cargo run -p release -- version
+      - name: Build
+        env:
+          # Where the app looks for updates.
+          QUOTA_RELEASE_REPO: ${{ env.RELEASE_REPO }}
+        run: cargo build --release -p quota
+      - name: Build the installer
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (-not (Test-Path $makensis)) { choco install nsis -y --no-progress }
+          New-Item -ItemType Directory -Force release | Out-Null
+          & $makensis /WX "/DVERSION=$env:VERSION" "/DEXE=$pwd\target\release\Quota.exe" "/DOUT=$pwd\release\Quota_${env:VERSION}_x64-setup.exe" packaging\windows\installer.nsi
+          exit $LASTEXITCODE
+      - name: Upload the installer
         uses: actions/upload-artifact@v7
         with:
           name: Quota-windows
-          path: |
-            target/release/bundle/nsis/*.exe
-            target/release/bundle/msi/*.msi
+          path: release/*-setup.exe
           if-no-files-found: error
-      - name: Write update manifest
+      - name: Sign it and write the update manifest
         if: env.RELEASE == 'true' && steps.version.outputs.signing == 'true'
         env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           VERSION: ${{ steps.version.outputs.version }}
           NOTES: ${{ github.event.head_commit.message }}
-        run: node scripts/latest-json.mjs
+        run: cargo run -p release -- manifest release
       - name: Keep the update manifest for the release
         if: env.RELEASE == 'true' && steps.version.outputs.signing == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: update-manifest
-          path: target/release/bundle/nsis/latest.json
+          path: release/latest.json
           if-no-files-found: error
       - name: Release skipped
         if: env.RELEASE == 'true' && steps.version.outputs.signing != 'true'
@@ -100,24 +109,22 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libdbus-1-dev
-      - run: npm ci
+          sudo apt-get install -y $LINUX_PACKAGES dpkg-dev
       - name: Set version
-        run: node scripts/ci-version.mjs
+        id: version
+        run: cargo run -p release -- version
+      - name: Build
+        run: cargo build --release -p quota
       - name: Build the .deb
-        run: npx tauri build --bundles deb --config src-tauri/tauri.ci.json
+        run: packaging/linux/deb.sh target/release/Quota "${{ steps.version.outputs.version }}" release
       - name: Upload the .deb
         uses: actions/upload-artifact@v7
         with:
           name: Quota-linux
-          path: target/release/bundle/deb/*.deb
+          path: release/*.deb
           if-no-files-found: error
 
   # Every push to the default branch becomes a release the app updates to. It
@@ -160,6 +167,5 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             release/*-setup.exe
-            release/*.msi
             release/latest.json
             ${{ needs.linux.result == 'success' && 'release/*.deb' || '' }}

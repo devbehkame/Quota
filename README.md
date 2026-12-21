@@ -37,8 +37,8 @@ The taskbar widget, next to the clock:
 ### Debian, Ubuntu and other Debian-based Linux
 
 1. Download `Quota_x.y.z_amd64.deb` from the same release (or the `Quota-linux` artifact of a **Build** run).
-2. Install it with `sudo apt install ./Quota_x.y.z_amd64.deb`, which also pulls in what it needs (WebKitGTK and the tray library).
-3. Start **Quota** from the app menu.
+2. Install it with `sudo apt install ./Quota_x.y.z_amd64.deb`, which also pulls in what it needs.
+3. Start **Quota** from the app menu. It draws with the graphics card, so it needs a working Vulkan driver (`mesa-vulkan-drivers` covers most PCs).
 
 On Linux, API keys are kept in your desktop keyring (GNOME Keyring or KWallet), "Start at login" adds an autostart entry, and the widget floats in the bottom-right corner (drag it anywhere). The app doesn't update itself on Linux: install each new .deb the same way. Built for Debian 12 / Ubuntu 22.04 and newer, 64-bit.
 
@@ -120,11 +120,11 @@ Until the signing secrets exist, builds still run and produce installers, but no
 ## Security
 
 - **Keys live in Windows Credential Manager**, which encrypts them with DPAPI under your Windows account. They are never written to the app's config file.
-- **The interface never sees your keys.** All network calls happen in the Rust backend. The web UI only gets the usage numbers back, and it renders them as plain text (no `innerHTML`), so a provider response can't inject markup.
+- **Saved keys are never shown again.** You can replace a key, but the app doesn't read it back into the form. Only the code that calls a provider loads its key.
 - **Your Claude, Codex and GitHub sign-ins are only read.** Quota never refreshes or rewrites them, so those tools keep working normally. Each is sent only to its own service (api.anthropic.com, chatgpt.com, api.github.com).
 - **Antigravity stays on your PC.** Quota only talks to Antigravity's local server on `127.0.0.1`, using the per-session token Antigravity gives it on its command line. That local server uses a self-signed certificate, so certificate checks are off for that one loopback connection only. Nothing goes over the internet.
 - **Network access is locked down:** HTTPS only, no redirects followed, strict timeouts, and each key goes only to its own provider's host. Requests follow your Windows proxy setting (so a VPN or proxy app that sets it works), and certificates trusted by Windows are accepted alongside the built-in list.
-- **Least-privilege Tauri setup:** a strict Content-Security-Policy, a frozen JS prototype, and only the permissions the UI needs. Links open only for an allow-listed set of provider sites.
+- **No web view:** the interface is native code, so there are no scripts or web pages in the app. Links open in your browser, and only for an allow-listed set of provider sites.
 - **No telemetry, no analytics, no accounts.**
 
 ## Features
@@ -145,30 +145,43 @@ Until the signing secrets exist, builds still run and produce installers, but no
 
 ## Development
 
-Requirements: Rust (stable), Node 20+, and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) (on Windows, WebView2 and the MSVC build tools).
+Requirements: Rust (stable), and on Windows the MSVC build tools. On Linux, also the packages listed as `LINUX_PACKAGES` in [build.yml](.github/workflows/build.yml).
 
 ```sh
-npm install
-npm run tauri dev       # run with hot reload
-npm run tauri build -- --config '{"bundle":{"createUpdaterArtifacts":false}}'   # installers without update signing
-cargo test --workspace  # provider parsing tests
+cargo run                                        # run it
+cargo test --workspace                           # tests
+cargo clippy --workspace --all-targets           # lints
+cargo build --release                            # target/release/Quota
+```
+
+To work on the interface without touching your own accounts, set `QUOTA_DEMO=1` before `cargo run`. It starts beside an installed Quota with made-up accounts. `app/src/demo.rs` lists the other options, such as opening a certain screen.
+
+The installers (CI builds these on every push):
+
+```sh
+# Windows, with NSIS
+makensis -DVERSION=0.1.0 -DEXE=%CD%\target\release\Quota.exe -DOUT=%CD%\Quota-setup.exe packaging/windows/installer.nsi
+# Debian and Ubuntu
+packaging/linux/deb.sh target/release/Quota 0.1.0 .
 ```
 
 Layout:
 
 ```
 crates/usage-core/   Provider clients and parsing (pure Rust, unit-tested, no UI)
-src-tauri/           Desktop shell: commands, Credential Manager, tray, config
-src/                 UI (TypeScript + CSS, no framework, ~25 KB)
+crates/release/      What CI runs to version, sign and publish a build
+app/src/             The app: commands, Credential Manager, tray, updates, config
+app/src/ui/          The interface, with GPUI: main window, dialogs, taskbar widget
+packaging/           Installers
 ```
 
-Adding a provider means one file in `crates/usage-core/src/providers/`, one enum variant, and one entry in `src/providers.ts`.
+Adding a provider means one file in `crates/usage-core/src/providers/`, one enum variant, one entry in `app/src/ui/providers.rs` and its logo in `app/src/ui/assets.rs`.
 
-## Why Tauri + Rust
+## Why GPUI + Rust
 
-- **Small and fast:** the installer is a few MB and idles at a fraction of an Electron app's memory. It uses Windows' built-in WebView2.
-- **Secure by construction:** the memory-safe Rust backend holds the secrets. The sandboxed UI only gets the permissions it needs.
-- **Nice UI:** the web stack makes a polished interface easy, and it still feels native (tray, autostart, single instance).
+- **Light and fast:** [GPUI](https://www.gpui.rs/) is the framework behind the Zed editor. It draws with the graphics card, in one process, without a browser engine.
+- **Secure by construction:** one memory-safe program, with no web page in it.
+- **Feels native:** tray, taskbar widget, start at sign-in and a single running copy.
 
 ## Credits
 

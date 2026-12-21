@@ -1,14 +1,13 @@
-//! The only bridge between the UI and the system. Every input is validated here.
+//! What the UI can ask the backend to do. Every input is validated here.
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
-use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, State};
 use usage_core::{Account, LocalDetection, ProviderKind, Snapshot};
 use zeroize::Zeroizing;
 
+use crate::app::{AppHandle, Event};
 use crate::config::{self, Config, Settings};
 use crate::{profiles, refresh, secrets, tray, widget};
 
@@ -38,10 +37,8 @@ impl AppState {
     }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone)]
 pub struct AccountView {
-    #[serde(flatten)]
     pub(crate) account: Account,
     pub(crate) has_secret: bool,
     pub(crate) profile_active: bool,
@@ -71,29 +68,21 @@ fn check_profile(cfg: &Config, account: &Account) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct AppView {
-    accounts: Vec<AccountView>,
-    settings: Settings,
-    snapshots: Vec<Snapshot>,
-    detected: LocalDetection,
-    detected_folders: HashMap<ProviderKind, String>,
-    version: String,
+    pub accounts: Vec<AccountView>,
+    pub settings: Settings,
+    pub snapshots: Vec<Snapshot>,
+    pub detected: LocalDetection,
+    pub detected_folders: HashMap<ProviderKind, String>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct AccountInput {
-    kind: ProviderKind,
-    label: String,
-    #[serde(default)]
-    monthly_budget: Option<f64>,
-    #[serde(default)]
-    data_path: Option<String>,
+    pub kind: ProviderKind,
+    pub label: String,
+    pub monthly_budget: Option<f64>,
+    pub data_path: Option<String>,
     /// A new key to store. Empty or missing means "keep the saved key".
-    #[serde(default)]
-    secret: Option<String>,
+    pub secret: Option<String>,
 }
 
 struct CleanInput {
@@ -151,9 +140,8 @@ fn clean(input: AccountInput) -> Result<CleanInput, String> {
 }
 
 /// Async so it runs off the main thread: detecting installed tools scans processes.
-#[tauri::command]
 pub async fn get_state(app: AppHandle) -> AppView {
-    let state = app.state::<AppState>();
+    let state = &app.state;
     let (accounts, settings) = {
         let cfg = state.config.lock().unwrap();
         (cfg.accounts.clone(), cfg.settings.clone())
@@ -168,12 +156,11 @@ pub async fn get_state(app: AppHandle) -> AppView {
             .into_iter()
             .filter_map(|k| Some((k, profiles::cli(k)?.inherited().ok()?)))
             .collect(),
-        version: app.package_info().version.to_string(),
     }
 }
 
-#[tauri::command]
-pub fn add_account(app: AppHandle, state: State<'_, AppState>, input: AccountInput) -> Result<AccountView, String> {
+pub fn add_account(app: AppHandle, input: AccountInput) -> Result<AccountView, String> {
+    let state = &app.state;
     let input = clean(input)?;
     if input.kind.requires_secret() && input.secret.is_none() {
         return Err("Paste an API key to add this account.".into());
@@ -202,8 +189,8 @@ pub fn add_account(app: AppHandle, state: State<'_, AppState>, input: AccountInp
     Ok(view(account))
 }
 
-#[tauri::command]
-pub async fn switch_profile(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<Vec<AccountView>, String> {
+pub async fn switch_profile(app: AppHandle, id: String) -> Result<Vec<AccountView>, String> {
+    let state = &app.state;
     let accounts = {
         let mut cfg = state.config.lock().unwrap();
         let mut next = cfg.clone();
@@ -234,17 +221,16 @@ pub async fn switch_profile(app: AppHandle, state: State<'_, AppState>, id: Stri
         cli.activate(&dir)?;
         cfg.accounts.clone()
     };
-    crate::hovercard::hide_now(&app);
+    app.emit(Event::HideCard);
     widget::notify(&app);
     Ok(accounts.into_iter().map(view).collect())
 }
 
-#[tauri::command]
 pub async fn open_codex_vscode(app: AppHandle, id: String) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let account = app.state::<AppState>().account(&id)?;
-        let local = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+        let account = app.state.account(&id)?;
+        let local = crate::app::local_data_dir().ok_or("Could not locate your local app data folder.")?;
         crate::codex_vscode::open(account, &local)
     }
     #[cfg(not(windows))]
@@ -254,13 +240,12 @@ pub async fn open_codex_vscode(app: AppHandle, id: String) -> Result<(), String>
     }
 }
 
-#[tauri::command]
 pub async fn update_account(
     app: AppHandle,
-    state: State<'_, AppState>,
     id: String,
     input: AccountInput,
 ) -> Result<AccountView, String> {
+    let state = &app.state;
     let input = clean(input)?;
     // A refresh for the old folder must finish before its cached state is discarded.
     let lock = state.locks.lock().unwrap().entry(id.clone()).or_default().clone();
@@ -290,7 +275,7 @@ pub async fn update_account(
     drop(cfg);
     if changed_folder {
         state.snapshots.lock().unwrap().remove(&id);
-        app.state::<crate::weekly::Weeks>().forget_profile(&id);
+        app.weeks.forget_profile(&id);
     }
     if let Some(s) = &input.secret {
         secrets::set(&account.id, s)?;
@@ -299,8 +284,8 @@ pub async fn update_account(
     Ok(view(account))
 }
 
-#[tauri::command]
-pub async fn remove_account(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
+pub async fn remove_account(app: AppHandle, id: String) -> Result<(), String> {
+    let state = &app.state;
     let settings = {
         let mut cfg = state.config.lock().unwrap();
         // A following slot can still be showing another profile when its
@@ -325,32 +310,31 @@ pub async fn remove_account(app: AppHandle, state: State<'_, AppState>, id: Stri
     };
     state.snapshots.lock().unwrap().remove(&id);
     tray::update_tooltip(&app);
-    let _ = app.emit("settings-changed", &settings);
+    app.emit(Event::Settings(settings));
     widget::sync(&app);
     Ok(())
 }
 
-#[tauri::command]
-pub fn reorder_accounts(state: State<'_, AppState>, ids: Vec<String>) -> Result<(), String> {
+pub fn reorder_accounts(app: AppHandle, ids: Vec<String>) -> Result<(), String> {
+    let state = &app.state;
     let mut cfg = state.config.lock().unwrap();
     let pos = |id: &str| ids.iter().position(|x| x == id).unwrap_or(usize::MAX);
     cfg.accounts.sort_by_key(|a| pos(&a.id));
     state.persist(&cfg)
 }
 
-#[tauri::command]
 pub async fn refresh_account(app: AppHandle, id: String) -> Result<Snapshot, String> {
     refresh::refresh(&app, &id, refresh::Trigger::Manual).await
 }
 
 /// Checks a form before saving. For an existing account, an empty key field means
 /// "use the saved key".
-#[tauri::command]
 pub async fn test_account(
-    state: State<'_, AppState>,
+    app: AppHandle,
     input: AccountInput,
     existing_id: Option<String>,
 ) -> Result<Snapshot, String> {
+    let state = &app.state;
     let input = clean(input)?;
     let secret = match (input.secret, existing_id.as_deref()) {
         (Some(s), _) => Some(s),
@@ -371,8 +355,8 @@ pub async fn test_account(
     Ok(Snapshot::from_result("test", result))
 }
 
-#[tauri::command]
-pub async fn save_settings(app: AppHandle, state: State<'_, AppState>, settings: Settings) -> Result<Settings, String> {
+pub async fn save_settings(app: AppHandle, settings: Settings) -> Result<Settings, String> {
+    let state = &app.state;
     let settings = settings.sanitized();
     {
         let mut cfg = state.config.lock().unwrap();
@@ -405,32 +389,18 @@ pub async fn save_settings(app: AppHandle, state: State<'_, AppState>, settings:
         }
     }
     let saved = state.config.lock().unwrap().settings.clone();
-    let _ = app.emit("settings-changed", &saved);
+    app.emit(Event::Settings(saved.clone()));
     widget::sync(&app);
     Ok(saved)
 }
 
 /// Re-checks all accounts now (toolbar button, tray menu, Ctrl+R).
-#[tauri::command]
 pub async fn refresh_all(app: AppHandle) {
     refresh::refresh_all(&app, refresh::Trigger::Manual).await;
 }
 
-#[tauri::command]
-pub fn hide_window(app: AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.hide();
-    }
-}
-
-#[tauri::command]
-pub fn quit_app(app: AppHandle) {
-    app.exit(0);
-}
-
 /// Opens the official GitHub CLI sign-in (`gh auth login --web`) in its own console
 /// window. Used for Copilot in VS Code, whose own sign-in Quota doesn't read.
-#[tauri::command]
 pub async fn github_sign_in() -> Result<(), String> {
     #[cfg(windows)]
     {

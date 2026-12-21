@@ -1,42 +1,52 @@
 [package]
-name = "usagecheck"
+name = "quota"
 description = "See how much usage is left on your Claude, ChatGPT and API accounts"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors = ["Quota"]
 
-[lib]
-name = "usagecheck_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
-
-[build-dependencies]
-tauri-build = { version = "2.7", features = [] }
+[[bin]]
+name = "Quota"
+path = "src/main.rs"
 
 [dependencies]
 usage-core = { path = "../crates/usage-core" }
-tauri = { version = "2.12", features = ["tray-icon", "image-png"] }
-tauri-plugin-autostart = "2.7"
-tauri-plugin-opener = "2.7"
-tauri-plugin-single-instance = "2.5"
-tauri-plugin-updater = "2.13"
+gpui = { version = "0.3", default-features = false }
+gpui_platform = { version = "0.3", default-features = false }
+auto-launch = "0.6"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+dirs = "6"
+futures = "0.3"
+minisign-verify = "0.3"
+raw-window-handle = "0.6"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "system-proxy", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-futures = "0.3"
+tokio = { version = "1", features = ["process", "rt-multi-thread", "sync", "time"] }
+unicode-segmentation = "1"
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
-tokio = { version = "1", features = ["process", "sync", "time"] }
 
-# Windows Credential Manager on Windows; other targets only build for development.
 [target.'cfg(windows)'.dependencies]
 jsonc-parser = { version = "0.34.2", features = ["cst"] }
 sha2 = "0.10"
+# Windows Credential Manager.
 keyring = { version = "3.6", features = ["windows-native"] }
+tray-icon = { version = "0.28", default-features = false }
 windows-sys = { version = "0.60", features = [
   "Win32_Foundation",
+  "Win32_Globalization",
   "Win32_Graphics_Gdi",
+  "Win32_Security",
   "Win32_System_Registry",
+  "Win32_System_SystemServices",
+  "Win32_System_Threading",
   "Win32_UI_Accessibility",
+  "Win32_UI_Controls",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
@@ -49,9 +59,16 @@ windows = { version = "0.62", features = [
   "Win32_UI_Accessibility",
 ] }
 
-# The desktop keyring (GNOME Keyring, KWallet) over the Secret Service API on Linux.
+# The desktop keyring (GNOME Keyring, KWallet) over the Secret Service API, and
+# the tray icon over D-Bus, on Linux.
 [target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { version = "0.3", default-features = false, features = ["wayland", "x11"] }
 keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust"] }
+ksni = { version = "0.3", features = ["blocking"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(not(any(windows, target_os = "linux")))'.dependencies]
 keyring = { version = "3.6" }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

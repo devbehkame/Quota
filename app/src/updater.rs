@@ -6,14 +6,24 @@
 //! using the window: it waits (up to an hour) until the window is closed or
 //! in the background, and restarts into the tray if that's where the app was.
 
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use base64::prelude::{Engine, BASE64_STANDARD};
 use chrono::{DateTime, Utc};
-use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager};
-use tauri_plugin_updater::UpdaterExt;
+use serde::Deserialize;
 
+use crate::app::{AppHandle, Event, MINIMIZED_ARG, VERSION};
+
+/// Where releases are published. CI sets this for repositories that release elsewhere.
+const RELEASE_REPO: &str = match option_env!("QUOTA_RELEASE_REPO") {
+    Some(repo) => repo,
+    None => "devbehkame/usagecheck",
+};
+/// The minisign public key every update must be signed for. Installed copies
+/// trust only this key, so it can't change.
+const PUBLIC_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDdDNUExQjFBNjY4MzIyQ0QKUldUTklvTm1HaHRhZkhQTm05ZlpySkVxVWJKOXRRNG52c2pEb0ljZWczK2VpWmRqYXpaT0xGU0EK";
 
 /// Linux builds ship as a .deb, which the updater can't install.
 const MANUAL_UPDATES: bool = cfg!(target_os = "linux");
@@ -24,15 +34,42 @@ const FIRST_CHECK_AFTER: Duration = Duration::from_secs(20);
 /// How long an automatic install may wait for the user to stop using the window.
 const MAX_DEFER: Duration = Duration::from_secs(60 * 60);
 
-#[derive(Serialize, Clone, Default, Debug)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum Stage {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading,
+    Installing,
+    Error,
+}
+
+#[derive(Clone, Default, Debug)]
 pub struct UpdateStatus {
-    /// "idle", "checking", "upToDate", "available", "downloading", "installing" or "error".
-    state: &'static str,
-    current_version: String,
-    new_version: Option<String>,
-    message: Option<String>,
-    checked_at: Option<DateTime<Utc>>,
+    pub stage: Stage,
+    pub new_version: Option<String>,
+    pub message: Option<String>,
+    pub checked_at: Option<DateTime<Utc>>,
+}
+
+/// `latest.json`, as published with each release.
+#[derive(Deserialize)]
+struct Manifest {
+    version: String,
+    platforms: std::collections::HashMap<String, Download>,
+}
+
+#[derive(Deserialize, Clone)]
+struct Download {
+    url: String,
+    signature: String,
+}
+
+struct Update {
+    version: String,
+    download: Download,
 }
 
 #[derive(Default)]
@@ -45,21 +82,14 @@ pub struct UpdaterState {
 
 fn set(app: &AppHandle, f: impl FnOnce(&mut UpdateStatus)) {
     let status = {
-        let st = app.state::<UpdaterState>();
-        let mut s = st.status.lock().unwrap();
+        let mut s = app.updater.status.lock().unwrap();
         f(&mut s);
         s.clone()
     };
-    let _ = app.emit("update-status", &status);
+    app.emit(Event::Update(status));
 }
 
-
 pub fn spawn(app: AppHandle) {
-    let version = app.package_info().version.to_string();
-    set(&app, |s| {
-        s.state = "idle";
-        s.current_version = version;
-    });
     // Development builds aren't released, so there is nothing to update to.
     if cfg!(debug_assertions) {
         return;
@@ -69,118 +99,150 @@ pub fn spawn(app: AppHandle) {
         set(&app, |s| s.message = Some(MANUAL_MESSAGE.into()));
         return;
     }
-    tauri::async_runtime::spawn(async move {
+    app.clone().spawn(async move {
         tokio::time::sleep(FIRST_CHECK_AFTER).await;
         loop {
-            check(&app, true, true).await;
+            check(&app, true).await;
             tokio::time::sleep(EVERY).await;
         }
     });
 }
 
-fn window_in_use(app: &AppHandle) -> bool {
-    app.get_webview_window("main")
-        .map(|w| w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false))
-        .unwrap_or(false)
+/// GitHub sends release downloads through a redirect, so this client follows
+/// them (unlike the one that carries keys), still only over HTTPS.
+fn client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30))
+        .user_agent(concat!("Quota/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| e.to_string())
 }
 
-fn window_hidden(app: &AppHandle) -> bool {
-    app.get_webview_window("main").map(|w| !w.is_visible().unwrap_or(true)).unwrap_or(true)
+/// "1.2.30" as numbers, so 0.1.9 < 0.1.10. Anything else isn't a release version.
+fn parse_version(v: &str) -> Option<[u64; 3]> {
+    let mut parts = v.trim().trim_start_matches('v').split('.').map(|p| p.parse().ok());
+    let out = [parts.next()??, parts.next()??, parts.next()??];
+    parts.next().is_none().then_some(out)
 }
 
-/// Checks for a newer release; installs it when `install` is true. Automatic
-/// installs wait while the window is being used.
-pub async fn check(app: &AppHandle, install: bool, automatic: bool) -> UpdateStatus {
-    let st = app.state::<UpdaterState>();
-    let Ok(_guard) = st.busy.try_lock() else {
-        return st.status.lock().unwrap().clone();
+fn newer(candidate: &str, current: &str) -> bool {
+    matches!((parse_version(candidate), parse_version(current)), (Some(a), Some(b)) if a > b)
+}
+
+async fn get(url: &str) -> Result<reqwest::Response, String> {
+    let response = client()?.get(url).send().await.map_err(|e| {
+        if e.is_connect() || e.is_timeout() { "connect".to_string() } else { e.to_string() }
+    })?;
+    response.error_for_status().map_err(|e| e.to_string())
+}
+
+async fn find() -> Result<Option<Update>, String> {
+    let url = format!("https://github.com/{RELEASE_REPO}/releases/latest/download/latest.json");
+    let manifest: Manifest = get(&url).await?.json().await.map_err(|e| e.to_string())?;
+    if !newer(&manifest.version, VERSION) {
+        return Ok(None);
+    }
+    let download = manifest.platforms.get("windows-x86_64").cloned().ok_or("This release has no Windows installer.")?;
+    Ok(Some(Update { version: manifest.version, download }))
+}
+
+/// Checks `data` against a signature and key as the release tools write them
+/// (minisign text, in base64).
+fn verify(data: &[u8], signature: &str, public_key: &str) -> Result<(), String> {
+    let text = |b64: &str| -> Option<String> { String::from_utf8(BASE64_STANDARD.decode(b64.trim()).ok()?).ok() };
+    let bad = |_| "signature mismatch".to_string();
+    let key = minisign_verify::PublicKey::decode(&text(public_key).ok_or("bad public key")?).map_err(bad)?;
+    let signature = minisign_verify::Signature::decode(&text(signature).ok_or("bad signature")?).map_err(bad)?;
+    key.verify(data, &signature, true).map_err(bad)
+}
+
+/// Downloads and verifies the installer, then starts it. It closes Quota,
+/// installs silently and starts the new version.
+async fn install(update: &Update, minimized: bool) -> Result<(), String> {
+    let bytes = get(&update.download.url).await?.bytes().await.map_err(|e| e.to_string())?;
+    verify(&bytes, &update.download.signature, PUBLIC_KEY)?;
+    // A fresh folder, so nothing already in Temp can stand in for the installer.
+    let dir = std::env::temp_dir().join(format!("quota-update-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir(&dir).map_err(|e| format!("Could not save the update: {e}"))?;
+    let installer = dir.join(format!("Quota_{}_x64-setup.exe", update.version));
+    std::fs::write(&installer, &bytes).map_err(|e| format!("Could not save the update: {e}"))?;
+    let mut command = std::process::Command::new(&installer);
+    command.args(["/S", "/R", "/UPDATE"]);
+    if minimized {
+        command.args(["/ARGS", MINIMIZED_ARG]);
+    }
+    command.spawn().map(drop).map_err(|e| format!("Could not start the installer: {e}"))
+}
+
+/// Checks for a newer release and installs it. Automatic installs wait while
+/// the window is being used.
+pub async fn check(app: &AppHandle, automatic: bool) -> UpdateStatus {
+    let Ok(_guard) = app.updater.busy.try_lock() else {
+        return current(app);
     };
     set(app, |s| {
-        s.state = "checking";
+        s.stage = Stage::Checking;
         s.message = None;
     });
-
-    // Restart into the tray if the app was only in the tray when it updated.
-    let builder = app.updater_builder();
-    let builder = if window_hidden(app) { builder.installer_args(["--minimized"]) } else { builder };
-    let found = match builder.build() {
-        Ok(u) => u.check().await,
-        Err(e) => Err(e),
-    };
-    let update = match found {
-        Ok(Some(u)) => u,
+    let update = match find().await {
+        Ok(Some(update)) => update,
         Ok(None) => {
             set(app, |s| {
-                s.state = "upToDate";
+                s.stage = Stage::UpToDate;
                 s.new_version = None;
                 s.checked_at = Some(Utc::now());
             });
             return current(app);
         }
         Err(e) => {
-            let msg = friendly(&e.to_string());
             set(app, |s| {
-                s.state = "error";
-                s.message = Some(msg);
+                s.stage = Stage::Error;
+                s.message = Some(friendly(&e));
                 s.checked_at = Some(Utc::now());
             });
             return current(app);
         }
     };
 
-    let version = update.version.clone();
-    if !install {
-        set(app, |s| {
-            s.state = "available";
-            s.new_version = Some(version);
-            s.checked_at = Some(Utc::now());
-        });
-        return current(app);
-    }
-
-    if automatic && window_in_use(app) {
-        let waited = {
-            let mut d = st.deferred_since.lock().unwrap();
-            d.get_or_insert_with(Instant::now).elapsed()
-        };
+    if automatic && app.main_focused.load(Ordering::Relaxed) {
+        let waited = app.updater.deferred_since.lock().unwrap().get_or_insert_with(Instant::now).elapsed();
         if waited < MAX_DEFER {
             set(app, |s| {
-                s.state = "available";
-                s.new_version = Some(version);
+                s.stage = Stage::Available;
+                s.new_version = Some(update.version);
                 s.message = Some("Installs automatically once you're done with this window.".into());
                 s.checked_at = Some(Utc::now());
             });
             return current(app);
         }
     }
-    *st.deferred_since.lock().unwrap() = None;
+    *app.updater.deferred_since.lock().unwrap() = None;
 
     set(app, |s| {
-        s.state = "downloading";
-        s.new_version = Some(version.clone());
+        s.stage = Stage::Downloading;
+        s.new_version = Some(update.version.clone());
         s.message = None;
         s.checked_at = Some(Utc::now());
     });
-    match update.download_and_install(|_, _| {}, || {}).await {
+    // Restart into the tray if the app was only in the tray when it updated.
+    let minimized = !app.main_open.load(Ordering::Relaxed);
+    match install(&update, minimized).await {
         Ok(()) => {
-            // On Windows the silent installer has taken over: it closes the app,
-            // installs, and starts the new version. Elsewhere, restart ourselves.
-            set(app, |s| s.state = "installing");
-            app.restart();
+            set(app, |s| s.stage = Stage::Installing);
+            app.emit(Event::Quit);
         }
-        Err(e) => {
-            let msg = friendly(&e.to_string());
-            set(app, |s| {
-                s.state = "error";
-                s.message = Some(msg);
-            });
-        }
+        Err(e) => set(app, |s| {
+            s.stage = Stage::Error;
+            s.message = Some(friendly(&e));
+        }),
     }
     current(app)
 }
 
-fn current(app: &AppHandle) -> UpdateStatus {
-    app.state::<UpdaterState>().status.lock().unwrap().clone()
+pub fn current(app: &AppHandle) -> UpdateStatus {
+    app.updater.status.lock().unwrap().clone()
 }
 
 fn friendly(raw: &str) -> String {
@@ -196,27 +258,48 @@ fn friendly(raw: &str) -> String {
     }
 }
 
-#[tauri::command]
-pub fn update_status(app: AppHandle) -> UpdateStatus {
-    current(&app)
-}
-
 /// "Check now" in Settings: installs straight away if a newer version exists.
-#[tauri::command]
 pub async fn check_for_updates(app: AppHandle) -> UpdateStatus {
     if cfg!(debug_assertions) {
         set(&app, |s| {
-            s.state = "error";
+            s.stage = Stage::Error;
             s.message = Some("Updates are only available in released builds.".into());
         });
         return current(&app);
     }
     if MANUAL_UPDATES {
         set(&app, |s| {
-            s.state = "idle";
+            s.stage = Stage::Idle;
             s.message = Some(MANUAL_MESSAGE.into());
         });
         return current(&app);
     }
-    check(&app, true, false).await
+    check(&app, false).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_compare_as_numbers() {
+        assert!(newer("0.1.10", "0.1.9"));
+        assert!(newer("v0.2.0", "0.1.99"));
+        assert!(!newer("0.1.9", "0.1.9"));
+        assert!(!newer("0.1.8", "0.1.9"));
+        assert!(!newer("0.1.x", "0.1.9"));
+        assert!(!newer("0.1.10.1", "0.1.9"));
+    }
+
+    // Made by `tauri signer` with a throwaway key: the format existing releases use.
+    #[test]
+    fn only_untouched_installers_signed_with_the_key_pass() {
+        let key = include_str!("../tests/update/key.pub");
+        let signature = include_str!("../tests/update/installer.bin.sig");
+        let data = include_bytes!("../tests/update/installer.bin");
+        assert!(verify(data, signature, key).is_ok());
+        assert!(verify(b"tampered", signature, key).is_err());
+        assert!(verify(data, signature, PUBLIC_KEY).is_err());
+        assert!(verify(data, "not base64!", key).is_err());
+    }
 }

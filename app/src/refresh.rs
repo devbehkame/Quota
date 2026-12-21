@@ -5,11 +5,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager};
 use usage_core::{Snapshot, UsageError};
 
-use crate::commands::AppState;
+use crate::app::{AppHandle, Event};
 use crate::{secrets, tray};
 
 const STALE_PREFIX: &str = "Showing the last values seen.";
@@ -37,18 +35,11 @@ pub struct Pace {
 
 pub type Pacing = Mutex<Pace>;
 
-#[derive(Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-struct RefreshState<'a> {
-    account_id: &'a str,
-    busy: bool,
-}
-
 /// Refreshes one account. Concurrent calls for the same account wait for the one
 /// in flight and reuse its result instead of hitting the provider twice, and
 /// providers are never asked more often than the pacing rules above allow.
 pub async fn refresh(app: &AppHandle, id: &str, trigger: Trigger) -> Result<Snapshot, String> {
-    let state = app.state::<AppState>();
+    let state = &app.state;
     let lock = state.locks.lock().unwrap().entry(id.to_string()).or_default().clone();
     let _guard = lock.lock().await;
 
@@ -70,7 +61,7 @@ pub async fn refresh(app: &AppHandle, id: &str, trigger: Trigger) -> Result<Snap
     let account = state.account(id)?;
     let secret = secrets::get(id)?;
     state.pace.lock().unwrap().last_fetch.insert(id.to_string(), now);
-    let _ = app.emit("refresh-state", RefreshState { account_id: id, busy: true });
+    app.emit(Event::Busy(id.to_string(), true));
     let result = match usage_core::fetch(&state.client, &account, secret.as_deref().map(|s| s.as_str())).await {
         Ok(mut usage) => {
             crate::weekly::apply(app, &account, &mut usage).await;
@@ -78,7 +69,7 @@ pub async fn refresh(app: &AppHandle, id: &str, trigger: Trigger) -> Result<Snap
         }
         err => err,
     };
-    let _ = app.emit("refresh-state", RefreshState { account_id: id, busy: false });
+    app.emit(Event::Busy(id.to_string(), false));
 
     let keep_previous = |msg: String| -> Snapshot {
         match previous.clone() {
@@ -120,25 +111,25 @@ pub async fn refresh(app: &AppHandle, id: &str, trigger: Trigger) -> Result<Snap
     // Ignore results for accounts deleted while the request was in flight.
     if state.account(id).is_ok() {
         state.snapshots.lock().unwrap().insert(id.to_string(), snap.clone());
-        let _ = app.emit("snapshot", &snap);
+        app.emit(Event::Snapshot(snap.clone()));
         tray::update_tooltip(app);
     }
     Ok(snap)
 }
 
 pub async fn refresh_all(app: &AppHandle, trigger: Trigger) {
-    let ids: Vec<String> = app.state::<AppState>().config.lock().unwrap().accounts.iter().map(|a| a.id.clone()).collect();
+    let ids: Vec<String> = app.state.config.lock().unwrap().accounts.iter().map(|a| a.id.clone()).collect();
     futures::future::join_all(ids.iter().map(|id| refresh(app, id, trigger))).await;
 }
 
 /// Refreshes everything at startup, then on the interval chosen in Settings.
 pub fn spawn_scheduler(app: AppHandle) {
-    tauri::async_runtime::spawn(async move {
+    app.clone().spawn(async move {
         refresh_all(&app, Trigger::Auto).await;
         let mut last = Instant::now();
         loop {
             tokio::time::sleep(Duration::from_secs(15)).await;
-            let mins = app.state::<AppState>().config.lock().unwrap().settings.refresh_minutes;
+            let mins = app.state.config.lock().unwrap().settings.refresh_minutes;
             if mins > 0 && last.elapsed() >= Duration::from_secs(u64::from(mins) * 60) {
                 last = Instant::now();
                 refresh_all(&app, Trigger::Auto).await;

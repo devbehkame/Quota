@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/usage-core", "src-tauri"]
+members = ["crates/usage-core", "crates/release", "app"]
+default-members = ["app"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,3 +14,9 @@ lto = true
 opt-level = "s"
 panic = "abort"
 strip = true
+
+# Signing is slow on purpose; unoptimised, it holds up the tests.
+[profile.dev.package.scrypt]
+opt-level = 3
+[profile.dev.package.salsa20]
+opt-level = 3

@@ -1,168 +1,57 @@
 //! The taskbar widget: a tiny borderless, always-on-top strip that sits on the
-//! Windows taskbar next to the clock and shows up to two accounts as
+//! Windows taskbar next to the clock and shows up to eight accounts as
 //! "icon + percentage". Windows 11 no longer lets apps embed into the taskbar, so
 //! the strip floats over it, re-docks when the taskbar moves, steps aside for
 //! full-screen apps, and can be dragged anywhere.
+//!
+//! This file decides what the strip shows and where it goes; `ui::strip` draws it.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(windows)]
 use std::sync::Mutex;
-use std::time::Duration;
 
-use serde::Serialize;
-use tauri::menu::{Menu, MenuItem};
-use tauri::{
-    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder,
-};
 use usage_core::{ProviderKind, Snapshot};
 
-use crate::commands::{self, AccountView, AppState};
+use crate::app::{AppHandle, Event};
+use crate::commands::{self, AccountView};
 use crate::config::WidgetSlot;
-use crate::tray;
 
-pub const LABEL: &str = "widget";
 /// Gap between the widget and the clock / notification area, in physical pixels.
 #[cfg_attr(not(windows), allow(dead_code))]
 const GAP: i32 = 8;
 
+#[cfg(windows)]
 #[derive(Default)]
 pub struct WidgetState {
-    /// The last position we set ourselves, to tell our moves apart from the user's drags.
-    last_set: Mutex<Option<(i32, i32)>>,
-    /// Bumped on every user drag; a delayed save only runs for the latest one.
-    save_generation: AtomicU64,
-    /// Hidden because a full-screen app is in front.
-    hidden_for_fullscreen: AtomicBool,
-    keeper_running: AtomicBool,
-    /// Where the taskbar's own buttons are, refreshed by the keeper.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    /// Where the taskbar's own buttons are, refreshed while the widget is open.
     layout: Mutex<Option<TaskbarLayout>>,
-    /// Serialises create/destroy so rapid toggles can't create two windows.
-    sync_lock: tokio::sync::Mutex<()>,
 }
 
-fn enabled(app: &AppHandle) -> bool {
-    app.state::<AppState>().config.lock().unwrap().settings.widget.enabled
-}
-
-/// Creates or closes the widget to match Settings, and tells it to redraw.
-///
-/// Windows are created from a background task, never inline: building a webview
-/// while the main thread is handling a command or menu click deadlocks on Windows
-/// (the whole app freezes). The lock keeps quick on/off toggles in order.
+/// Opens or closes the widget to match Settings, and tells it to redraw.
 pub fn sync(app: &AppHandle) {
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let ws = app.state::<WidgetState>();
-        let _serial = ws.sync_lock.lock().await;
-        let on = enabled(&app);
-        tray::set_widget_checked(&app, on);
-        match (on, app.get_webview_window(LABEL)) {
-            (true, None) => {
-                if let Err(e) = create(&app) {
-                    eprintln!("could not create the taskbar widget: {e}");
-                }
-            }
-            (false, Some(w)) => {
-                crate::hovercard::destroy(&app);
-                let _ = w.destroy();
-            }
-            _ => notify(&app),
-        }
-    });
+    app.emit(Event::WidgetSync);
 }
 
 /// Asks the widget to reload what it shows (accounts or slots changed).
 pub fn notify(app: &AppHandle) {
-    let _ = app.emit("widget-update", ());
+    app.emit(Event::WidgetReload);
 }
 
-fn create(app: &AppHandle) -> tauri::Result<()> {
-    let w = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("widget.html".into()))
-        .title("Quota widget")
-        .inner_size(150.0, 32.0)
-        .decorations(false)
-        .transparent(true)
-        .shadow(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .resizable(false)
-        .maximizable(false)
-        .minimizable(false)
-        .focused(false)
-        .visible(false)
-        .build()?;
-    make_tool_window(&w);
-    #[cfg(windows)]
-    if let Some(h) = win::raw(&w) {
-        win::spawn_zorder_guard(h);
-    }
-    if let Err(e) = crate::hovercard::create(app) {
-        eprintln!("could not create the widget's hover card: {e}");
-    }
-    spawn_keeper(app.clone());
-
-    // The page normally shows the window once it has measured itself; if that
-    // hasn't happened after a few seconds, show it at the default size anyway.
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(4)).await;
-        if let Some(w) = app.get_webview_window(LABEL) {
-            let hidden_for_fullscreen = app.state::<WidgetState>().hidden_for_fullscreen.load(Ordering::Relaxed);
-            if !w.is_visible().unwrap_or(true) && !hidden_for_fullscreen {
-                place(&app, &w);
-                let _ = w.show();
-            }
-        }
-    });
-    Ok(())
-}
-
-/// No Alt+Tab entry, and clicking it never takes focus from what you're doing.
-pub fn make_tool_window(_w: &WebviewWindow) {
-    #[cfg(windows)]
-    win::make_tool_window(_w);
-}
-
-/// Called by the widget page once it knows how big its content is.
-#[tauri::command]
-pub fn widget_layout(app: AppHandle, window: WebviewWindow, width: f64, height: f64) {
-    if window.label() != LABEL {
-        return;
-    }
-    let size = LogicalSize::new(width.clamp(24.0, 480.0).ceil(), height.clamp(20.0, 72.0).ceil());
-    let physical: PhysicalSize<u32> = size.to_physical(window.scale_factor().unwrap_or(1.0));
-    // Resize and move in one step: separate calls show a frame at the old
-    // position with the new size, which looks like a flash on the taskbar.
-    let pos = target_position(&app, physical);
-    set_bounds(&window, pos, physical);
-    let hidden_for_fullscreen = app.state::<WidgetState>().hidden_for_fullscreen.load(Ordering::Relaxed);
-    if !hidden_for_fullscreen && !window.is_visible().unwrap_or(false) {
-        let _ = window.show();
-    }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone)]
 pub struct WidgetItem {
-    account_id: String,
-    kind: ProviderKind,
-    label: String,
+    pub account_id: String,
+    pub kind: ProviderKind,
+    pub label: String,
     /// The gauge to show; `None` = the tightest one.
-    meter: Option<String>,
+    pub meter: Option<String>,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct WidgetView {
-    items: Vec<WidgetItem>,
-    snapshots: Vec<Snapshot>,
-    /// Whether the Windows taskbar uses the light theme (for text colour).
-    light_taskbar: bool,
+    pub items: Vec<WidgetItem>,
+    pub snapshots: Vec<Snapshot>,
     /// Show the weekly bar under each slot.
-    weekly_bar: bool,
+    pub weekly_bar: bool,
     /// Show the details card on hover (otherwise on click).
-    hover_card: bool,
+    pub hover_card: bool,
 }
 
 fn widget_items(accounts: &[usage_core::Account], slots: &[WidgetSlot], profiles: &[AccountView]) -> Vec<WidgetItem> {
@@ -183,9 +72,8 @@ fn widget_items(accounts: &[usage_core::Account], slots: &[WidgetSlot], profiles
 }
 
 /// Resolve the active folders on startup and on each successful switch.
-#[tauri::command]
 pub async fn widget_state(app: AppHandle) -> WidgetView {
-    let state = app.state::<AppState>();
+    let state = &app.state;
     let (accounts, settings) = {
         let cfg = state.config.lock().unwrap();
         (cfg.accounts.clone(), cfg.settings.widget.clone())
@@ -203,132 +91,71 @@ pub async fn widget_state(app: AppHandle) -> WidgetView {
         items.iter().filter_map(|i| snaps.get(&i.account_id).cloned()).collect()
     };
     WidgetView {
-        items, snapshots, light_taskbar: light_taskbar(),
-        weekly_bar: settings.weekly_bar, hover_card: settings.hover_card,
+        items, snapshots, weekly_bar: settings.weekly_bar, hover_card: settings.hover_card,
     }
-}
-
-#[tauri::command]
-pub fn widget_open_main(app: AppHandle) {
-    tray::show_main(&app);
-}
-
-/// Right-click on the widget: a small native menu with "Open app" and "Hide widget".
-#[tauri::command]
-pub fn widget_menu(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
-    crate::hovercard::hide_now(&app);
-    // The tray's menu handler receives every menu event: "show" opens the app and
-    // "widget" toggles the widget, which is on while this menu can be opened.
-    let open = MenuItem::with_id(&app, "show", "Open app", true, None::<&str>).map_err(|e| e.to_string())?;
-    let hide = MenuItem::with_id(&app, "widget", "Hide widget", true, None::<&str>).map_err(|e| e.to_string())?;
-    let menu = Menu::with_items(&app, &[&open, &hide]).map_err(|e| e.to_string())?;
-    window.popup_menu(&menu).map_err(|e| e.to_string())
 }
 
 /// Forgets a dragged position and docks the widget next to the clock again.
-#[tauri::command]
-pub fn widget_reset_position(app: AppHandle) -> Result<(), String> {
-    let state = app.state::<AppState>();
-    {
-        let mut cfg = state.config.lock().unwrap();
-        cfg.widget_position = None;
-        state.persist(&cfg)?;
-    }
-    if let Some(w) = app.get_webview_window(LABEL) {
-        place(&app, &w);
-    }
+pub fn reset_position(app: &AppHandle) -> Result<(), String> {
+    save_position(app, None)?;
+    app.emit(Event::WidgetDock);
     Ok(())
 }
 
-/// Remembers where the user dragged the widget.
-pub fn on_moved(app: &AppHandle, pos: PhysicalPosition<i32>) {
-    let ws = app.state::<WidgetState>();
-    let ours = *ws.last_set.lock().unwrap();
-    if ours.is_some_and(|(x, y)| (x - pos.x).abs() <= 3 && (y - pos.y).abs() <= 3) {
-        return;
-    }
-    let state = app.state::<AppState>();
-    state.config.lock().unwrap().widget_position = Some((pos.x, pos.y));
-    *ws.last_set.lock().unwrap() = Some((pos.x, pos.y));
-
-    // Moves arrive many times per second while dragging; save once it settles.
-    let generation = ws.save_generation.fetch_add(1, Ordering::Relaxed) + 1;
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(700)).await;
-        if app.state::<WidgetState>().save_generation.load(Ordering::Relaxed) == generation {
-            let state = app.state::<AppState>();
-            let cfg = state.config.lock().unwrap();
-            let _ = state.persist(&cfg);
-        }
-    });
+/// Remembers where the user dragged the widget (`None` docks it).
+pub fn save_position(app: &AppHandle, pos: Option<(i32, i32)>) -> Result<(), String> {
+    let mut cfg = app.state.config.lock().unwrap();
+    cfg.widget_position = pos;
+    app.state.persist(&cfg)
 }
 
-/// Puts the widget where the user left it, or docks it beside the clock.
-fn place(app: &AppHandle, window: &WebviewWindow) {
-    let size = window.outer_size().unwrap_or(PhysicalSize::new(150, 32));
-    let pos = target_position(app, size);
-    if window.outer_position().is_ok_and(|p| (p.x, p.y) == pos) {
-        return;
-    }
-    let _ = window.set_position(PhysicalPosition::new(pos.0, pos.1));
+pub fn saved_position(app: &AppHandle) -> Option<(i32, i32)> {
+    app.state.config.lock().unwrap().widget_position
 }
 
-/// Where a widget of `size` belongs; remembered so our own moves aren't taken for drags.
-fn target_position(app: &AppHandle, size: PhysicalSize<u32>) -> (i32, i32) {
-    let saved = app.state::<AppState>().config.lock().unwrap().widget_position;
-    let pos = saved
-        .filter(|&(x, y)| on_screen(app, x, y))
-        .or_else(|| docked_position(app, size))
-        .unwrap_or_else(|| fallback_position(app, size));
-    *app.state::<WidgetState>().last_set.lock().unwrap() = Some(pos);
-    pos
-}
-
+/// Where a widget of `size` belongs: where the user left it, or beside the clock.
 #[cfg(windows)]
-pub fn set_bounds(window: &WebviewWindow, pos: (i32, i32), size: PhysicalSize<u32>) {
-    match win::raw(window) {
-        Some(h) => win::set_bounds(h, pos, (size.width as i32, size.height as i32)),
-        None => {
-            let _ = window.set_size(size);
-            let _ = window.set_position(PhysicalPosition::new(pos.0, pos.1));
-        }
-    }
-}
-
-#[cfg(not(windows))]
-pub fn set_bounds(window: &WebviewWindow, pos: (i32, i32), size: PhysicalSize<u32>) {
-    let _ = window.set_size(size);
-    let _ = window.set_position(PhysicalPosition::new(pos.0, pos.1));
-}
-
-fn on_screen(app: &AppHandle, x: i32, y: i32) -> bool {
-    app.available_monitors().unwrap_or_default().iter().any(|m| {
-        let (p, s) = (m.position(), m.size());
-        x >= p.x && y >= p.y && x < p.x + s.width as i32 - 8 && y < p.y + s.height as i32 - 8
-    })
-}
-
-#[cfg(windows)]
-fn docked_position(app: &AppHandle, size: PhysicalSize<u32>) -> Option<(i32, i32)> {
-    let layout = app.state::<WidgetState>().layout.lock().unwrap().clone().or_else(win::basic_layout)?;
-    Some(dock_layout(&layout, (size.width as i32, size.height as i32)))
-}
-
-#[cfg(not(windows))]
-fn docked_position(_app: &AppHandle, _size: PhysicalSize<u32>) -> Option<(i32, i32)> {
-    None
+pub fn position(app: &AppHandle, size: (i32, i32)) -> (i32, i32) {
+    let docked = || {
+        let layout = app.widget.layout.lock().unwrap().clone().or_else(win::basic_layout)?;
+        Some(dock_layout(&layout, size))
+    };
+    saved_position(app)
+        .filter(|&(x, y)| win::on_screen(x, y))
+        .or_else(docked)
+        .or_else(|| win::monitor_at((0, 0)).map(|screen| fallback_position(screen, size)))
+        .unwrap_or((100, 100))
 }
 
 /// Bottom-right corner of the main screen, above where a taskbar would be.
-fn fallback_position(app: &AppHandle, size: PhysicalSize<u32>) -> (i32, i32) {
-    match app.primary_monitor().ok().flatten() {
-        Some(m) => {
-            let (p, s) = (m.position(), m.size());
-            (p.x + s.width as i32 - size.width as i32 - 24, p.y + s.height as i32 - size.height as i32 - 64)
+pub fn fallback_position((_, _, right, bottom): Rect, (w, h): (i32, i32)) -> (i32, i32) {
+    (right - w - 24, bottom - h - 64)
+}
+
+/// Re-reads where the taskbar buttons are; true if that moved. Slow (UI
+/// Automation), so call it on a worker thread.
+#[cfg(windows)]
+pub fn rescan_layout(app: &AppHandle) -> bool {
+    let Some(layout) = win::full_layout() else { return false };
+    let mut current = app.widget.layout.lock().unwrap();
+    let changed = current.as_ref() != Some(&layout);
+    *current = Some(layout);
+    changed
+}
+
+/// Above the hovered item (or below it when there's no room), kept on screen.
+/// All in the same pixels; `item_x` is the item's left edge on screen.
+pub fn card_position(widget: Rect, item_x: i32, (w, h): (i32, i32), screen: Option<Rect>) -> (i32, i32) {
+    let (_, top, _, bottom) = widget;
+    let mut x = item_x;
+    let mut y = top - h - GAP;
+    if let Some((left, screen_top, right, _)) = screen {
+        if y < screen_top {
+            y = bottom + GAP;
         }
-        None => (100, 100),
+        x = x.min(right - w - GAP).max(left + GAP);
     }
+    (x, y)
 }
 
 /// Rect as (left, top, right, bottom).
@@ -382,119 +209,41 @@ pub fn dock_layout(l: &TaskbarLayout, (w, h): (i32, i32)) -> (i32, i32) {
 }
 
 #[cfg(windows)]
-fn light_taskbar() -> bool {
-    win::light_taskbar()
-}
+pub use win::light_taskbar;
 
 #[cfg(not(windows))]
-fn light_taskbar() -> bool {
+pub fn light_taskbar() -> bool {
     false
 }
 
-/// Keeps the widget above the taskbar, re-docks it when the taskbar changes, and
-/// hides it while a full-screen app (game, video, presentation) is in front.
-fn spawn_keeper(app: AppHandle) {
-    let ws = app.state::<WidgetState>();
-    if ws.keeper_running.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    tauri::async_runtime::spawn(async move {
-        let mut last_bar = None;
-        let mut last_light = light_taskbar();
-        let mut tick: u32 = 0;
-        loop {
-            tokio::time::sleep(Duration::from_millis(1500)).await;
-            let Some(w) = app.get_webview_window(LABEL) else {
-                app.state::<WidgetState>().keeper_running.store(false, Ordering::SeqCst);
-                return;
-            };
-            tick = tick.wrapping_add(1);
-            keep(&app, &w, &mut last_bar);
-            #[cfg(windows)]
-            if tick.is_multiple_of(2) {
-                rescan_layout(&app);
-            }
-            if tick.is_multiple_of(10) {
-                let light = light_taskbar();
-                if light != last_light {
-                    last_light = light;
-                    notify(&app);
-                }
-            }
-        }
-    });
-}
-
 #[cfg(windows)]
-fn keep(app: &AppHandle, w: &WebviewWindow, last_bar: &mut Option<Rect>) {
-    let ws = app.state::<WidgetState>();
-    let Some(hwnd) = win::raw(w) else { return };
-    if win::fullscreen_app_active(hwnd) {
-        if !ws.hidden_for_fullscreen.swap(true, Ordering::Relaxed) {
-            let _ = w.hide();
-            crate::hovercard::hide_now(app);
-        }
-        return;
-    }
-    if ws.hidden_for_fullscreen.swap(false, Ordering::Relaxed) {
-        let _ = w.show();
-    }
-    // Re-dock when the taskbar moves, resizes, the tray grows, or apps open and
-    // close (the button layout is read off the main thread, every few seconds).
-    let bar = win::taskbar().map(|t| t.tray.unwrap_or(t.bar));
-    if bar != *last_bar {
-        *last_bar = bar;
-        rescan_layout(app);
-    }
-    win::raise(hwnd);
-}
-
-#[cfg(not(windows))]
-fn keep(_app: &AppHandle, _w: &WebviewWindow, _last_bar: &mut Option<Rect>) {}
-
-/// Re-reads where the taskbar buttons are (UI Automation, on a worker thread)
-/// and re-docks the widget if that changed.
-#[cfg(windows)]
-fn rescan_layout(app: &AppHandle) {
-    let app = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let Some(layout) = win::full_layout() else { return };
-        let ws = app.state::<WidgetState>();
-        let changed = {
-            let mut cur = ws.layout.lock().unwrap();
-            let changed = cur.as_ref() != Some(&layout);
-            *cur = Some(layout);
-            changed
-        };
-        let manual = app.state::<AppState>().config.lock().unwrap().widget_position.is_some();
-        if changed && !manual {
-            if let Some(w) = app.get_webview_window(LABEL) {
-                place(&app, &w);
-            }
-        }
-    });
-}
-
-#[cfg(windows)]
-mod win {
+pub mod win {
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
     use std::ptr::{null, null_mut};
 
-    use tauri::WebviewWindow;
-    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HWND, RECT};
-    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        MONITOR_DEFAULTTOPRIMARY,
+    };
+    use windows_sys::Win32::System::SystemServices::MK_LBUTTON;
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
     use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+    use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
     use windows_sys::Win32::UI::Shell::{
-        SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+        DefSubclassProc, RemoveWindowSubclass, SHQueryUserNotificationState, SetWindowSubclass, QUNS_BUSY,
+        QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
-        GetWindowRect, IsWindow, IsWindowVisible, MsgWaitForMultipleObjects, PeekMessageW, SetWindowLongPtrW,
-        SetWindowPos, TranslateMessage, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE,
-        GW_HWNDPREV, HWND_TOPMOST, MSG, PM_REMOVE, QS_ALLINPUT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-        SWP_NOSIZE, SWP_NOZORDER, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        DispatchMessageW, FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindow,
+        GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, MsgWaitForMultipleObjects, PeekMessageW,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW,
+        EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HWND_TOPMOST, MA_NOACTIVATE, MSG, PM_REMOVE,
+        QS_ALLINPUT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+        SWP_SHOWWINDOW, SW_HIDE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+        WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_RBUTTONUP,
+        WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
     };
 
     use super::Rect;
@@ -503,7 +252,7 @@ mod win {
         s.encode_utf16().chain(Some(0)).collect()
     }
 
-    fn rect_of(hwnd: HWND) -> Option<Rect> {
+    pub fn rect_of(hwnd: HWND) -> Option<Rect> {
         // SAFETY: `hwnd` is a window handle; GetWindowRect only writes into `r`.
         unsafe {
             let mut r: RECT = zeroed();
@@ -529,13 +278,31 @@ mod win {
         }
     }
 
-    fn monitor_of(hwnd: HWND) -> Option<RECT> {
+    fn monitor_rect(monitor: HMONITOR) -> Option<Rect> {
         // SAFETY: read-only monitor query with a correctly sized MONITORINFO.
         unsafe {
             let mut mi: MONITORINFO = zeroed();
             mi.cbSize = size_of::<MONITORINFO>() as u32;
-            (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi) != 0).then_some(mi.rcMonitor)
+            (GetMonitorInfoW(monitor, &mut mi) != 0)
+                .then_some((mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom))
         }
+    }
+
+    /// The screen a window is (mostly) on.
+    pub fn monitor_of(hwnd: HWND) -> Option<Rect> {
+        // SAFETY: read-only query; a stale handle gives the nearest screen.
+        monitor_rect(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
+    }
+
+    /// The screen at a point, or the main one.
+    pub fn monitor_at((x, y): (i32, i32)) -> Option<Rect> {
+        // SAFETY: read-only query.
+        monitor_rect(unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTOPRIMARY) })
+    }
+
+    /// Whether a widget placed here would be visible.
+    pub fn on_screen(x: i32, y: i32) -> bool {
+        monitor_at((x, y)).is_some_and(|(l, t, r, b)| x >= l && y >= t && x < r - 8 && y < b - 8)
     }
 
     fn bar_hwnd() -> Option<HWND> {
@@ -547,7 +314,7 @@ mod win {
     /// Taskbar and tray only (cheap; used until the button scan has run).
     pub fn basic_layout() -> Option<super::TaskbarLayout> {
         let tb = taskbar()?;
-        let at_top = bar_hwnd().and_then(monitor_of).is_some_and(|m| tb.bar.1 <= m.top + 2);
+        let at_top = bar_hwnd().and_then(monitor_of).is_some_and(|m| tb.bar.1 <= m.1 + 2);
         Some(super::TaskbarLayout { bar: tb.bar, tray: tb.tray, occupied: Vec::new(), at_top })
     }
 
@@ -615,25 +382,181 @@ mod win {
         }
     }
 
-    pub fn raw(w: &WebviewWindow) -> Option<HWND> {
-        w.hwnd().ok().map(|h| h.0 as HWND)
-    }
-
-    /// No Alt+Tab entry, and clicking it doesn't steal focus from what you're doing.
-    pub fn make_tool_window(w: &WebviewWindow) {
-        let Some(h) = raw(w) else { return };
-        // SAFETY: `h` is our own top-level window.
+    /// Turns a new window into a bare strip: no frame, no Alt+Tab entry, and
+    /// clicking it doesn't steal focus from what you're doing.
+    pub fn make_tool_window(h: HWND) {
+        // SAFETY: `h` is our own top-level window, on this thread.
         unsafe {
-            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-            SetWindowLongPtrW(h, GWL_EXSTYLE, ex | (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as isize);
+            let visible = GetWindowLongPtrW(h, GWL_STYLE) & WS_VISIBLE as isize;
+            SetWindowLongPtrW(h, GWL_STYLE, WS_POPUP as isize | visible);
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) & !(WS_EX_APPWINDOW as isize);
+            SetWindowLongPtrW(h, GWL_EXSTYLE, ex | (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST) as isize);
+            let keep = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+            SetWindowPos(h, null_mut(), 0, 0, 0, 0, keep);
+            SetWindowSubclass(h, Some(on_message), 1, 0);
         }
     }
 
-    /// Moves and resizes in a single call, without changing focus or z-order.
-    pub fn set_bounds(h: HWND, (x, y): (i32, i32), (w, ht): (i32, i32)) {
-        // SAFETY: `h` is our own window; only its position and size change.
+    /// Lets the strip be dragged: press, move a few pixels, release.
+    pub fn make_draggable(h: HWND, app: crate::app::AppHandle) {
+        STRIP.with(|s| *s.borrow_mut() = Some(Strip { hwnd: h as isize, app, press: None, dragging: false }));
+    }
+
+    /// The draggable strip. Only the main thread, which owns the window, touches it.
+    struct Strip {
+        hwnd: isize,
+        app: crate::app::AppHandle,
+        /// Where the pointer went down, and the window's corner at that moment.
+        press: Option<(POINT, (i32, i32))>,
+        dragging: bool,
+    }
+
+    thread_local! {
+        static STRIP: std::cell::RefCell<Option<Strip>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// What a mouse message means for the strip.
+    enum Act {
+        Pass,
+        Swallow,
+        Move(i32, i32),
+        Drop,
+        Menu(crate::app::AppHandle),
+    }
+
+    fn strip_message(h: HWND, message: u32, wparam: WPARAM) -> Act {
+        STRIP.with(|s| {
+            let Ok(mut slot) = s.try_borrow_mut() else { return Act::Pass };
+            let Some(strip) = slot.as_mut().filter(|s| s.hwnd == h as isize) else { return Act::Pass };
+            match message {
+                WM_LBUTTONDOWN => {
+                    strip.dragging = false;
+                    strip.press = cursor().zip(rect_of(h)).map(|(at, r)| (at, (r.0, r.1)));
+                    Act::Pass
+                }
+                WM_MOUSEMOVE => {
+                    let (Some((from, corner)), Some(at)) = (strip.press, cursor()) else { return Act::Pass };
+                    if wparam & MK_LBUTTON as usize == 0 {
+                        // The release went to another window.
+                        strip.press = None;
+                        return if std::mem::take(&mut strip.dragging) { Act::Drop } else { Act::Pass };
+                    }
+                    let (dx, dy) = (at.x - from.x, at.y - from.y);
+                    if !strip.dragging {
+                        if dx * dx + dy * dy <= 16 {
+                            return Act::Pass;
+                        }
+                        strip.dragging = true;
+                        strip.app.emit(crate::app::Event::WidgetDragged(None));
+                    }
+                    Act::Move(corner.0 + dx, corner.1 + dy)
+                }
+                WM_LBUTTONUP => {
+                    strip.press = None;
+                    if std::mem::take(&mut strip.dragging) { Act::Drop } else { Act::Pass }
+                }
+                // Another window took the mouse (Alt+Tab, a lock screen).
+                WM_CAPTURECHANGED => {
+                    strip.press = None;
+                    if std::mem::take(&mut strip.dragging) { Act::Drop } else { Act::Pass }
+                }
+                WM_RBUTTONUP => Act::Menu(strip.app.clone()),
+                _ if strip.dragging && message == WM_MOUSELEAVE => Act::Swallow,
+                _ => Act::Pass,
+            }
+        })
+    }
+
+    unsafe extern "system" fn on_message(
+        h: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        if message == WM_MOUSEACTIVATE {
+            return MA_NOACTIVATE as LRESULT;
+        }
+        if message == WM_NCDESTROY {
+            STRIP.with(|s| {
+                if let Ok(mut s) = s.try_borrow_mut() {
+                    if s.as_ref().is_some_and(|s| s.hwnd == h as isize) {
+                        *s = None;
+                    }
+                }
+            });
+            RemoveWindowSubclass(h, Some(on_message), 1);
+            return DefSubclassProc(h, message, wparam, lparam);
+        }
+        match strip_message(h, message, wparam) {
+            Act::Pass => DefSubclassProc(h, message, wparam, lparam),
+            Act::Swallow => 0,
+            Act::Move(x, y) => {
+                SetWindowPos(h, null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                0
+            }
+            Act::Menu(app) => {
+                let done = DefSubclassProc(h, message, wparam, lparam);
+                app.emit(crate::app::Event::HideCard);
+                crate::tray::widget_menu(h as isize);
+                done
+            }
+            // The end of a drag isn't a click, so the interface only hears that the button went up elsewhere.
+            Act::Drop => {
+                if let Some((x, y, ..)) = rect_of(h) {
+                    STRIP.with(|s| {
+                        if let Some(s) = s.borrow().as_ref() {
+                            s.app.emit(crate::app::Event::WidgetDragged(Some((x, y))));
+                        }
+                    });
+                }
+                if message == WM_LBUTTONUP {
+                    let outside = (-1i32 as u32 as isize) & 0xffff_ffff;
+                    return DefSubclassProc(h, message, wparam, outside);
+                }
+                DefSubclassProc(h, message, wparam, lparam)
+            }
+        }
+    }
+
+    pub fn cursor() -> Option<POINT> {
+        let mut p = POINT { x: 0, y: 0 };
+        // SAFETY: writes one POINT.
+        (unsafe { GetCursorPos(&mut p) } != 0).then_some(p)
+    }
+
+    /// Whether the mouse pointer is over any of these windows right now.
+    pub fn pointer_over(windows: &[HWND]) -> bool {
+        let Some(p) = cursor() else { return true };
+        windows.iter().any(|&h| {
+            // A stale handle isn't visible.
+            visible(h) && rect_of(h).is_some_and(|(l, t, r, b)| p.x >= l && p.y >= t && p.x < r && p.y < b)
+        })
+    }
+
+    pub fn visible(h: HWND) -> bool {
+        // SAFETY: plain query.
+        unsafe { IsWindowVisible(h) != 0 }
+    }
+
+    /// Moves and resizes in a single call (separate ones flash on the taskbar),
+    /// without changing focus; with `show`, also brings it up in front.
+    pub fn set_bounds(h: HWND, (x, y): (i32, i32), (w, ht): (i32, i32), show: bool) {
+        let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        if show {
+            flags |= SWP_SHOWWINDOW;
+        }
+        // SAFETY: `h` is our own window.
         unsafe {
-            SetWindowPos(h, null_mut(), x, y, w, ht, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            SetWindowPos(h, HWND_TOPMOST, x, y, w, ht, flags);
+        }
+    }
+
+    pub fn hide(h: HWND) {
+        // SAFETY: `h` is our own window.
+        unsafe {
+            ShowWindow(h, SW_HIDE);
         }
     }
 
@@ -784,13 +707,8 @@ mod win {
                 return false;
             }
             let Some((l, t, r, b)) = rect_of(fg) else { return false };
-            let mut mi: MONITORINFO = zeroed();
-            mi.cbSize = size_of::<MONITORINFO>() as u32;
-            if GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut mi) == 0 {
-                return false;
-            }
-            let m = mi.rcMonitor;
-            l <= m.left && t <= m.top && r >= m.right && b >= m.bottom
+            let Some(m) = monitor_of(fg) else { return false };
+            l <= m.0 && t <= m.1 && r >= m.2 && b >= m.3
         }
     }
 
@@ -818,7 +736,7 @@ mod win {
 
 #[cfg(test)]
 mod tests {
-    use super::{dock_layout, widget_items, AccountView, TaskbarLayout, WidgetSlot};
+    use super::{card_position, dock_layout, widget_items, AccountView, TaskbarLayout, WidgetSlot};
     use usage_core::{Account, ProviderKind};
 
     fn profile(id: &str, kind: ProviderKind, active: bool) -> AccountView {
@@ -898,5 +816,14 @@ mod tests {
     fn docks_above_tray_on_vertical_taskbar() {
         let l = TaskbarLayout { bar: (0, 0, 64, 1080), tray: Some((0, 900, 64, 1080)), occupied: vec![], at_top: false };
         assert_eq!(dock_layout(&l, (60, 30)), (2, 900 - 30 - 8));
+    }
+
+    #[test]
+    fn card_sits_above_its_item_and_stays_on_screen() {
+        let screen = Some((0, 0, 1920, 1080));
+        assert_eq!(card_position((1400, 1040, 1700, 1072), 1410, (360, 300), screen), (1410, 1040 - 300 - 8));
+        assert_eq!(card_position((1700, 1040, 1900, 1072), 1800, (360, 300), screen), (1920 - 360 - 8, 732));
+        // Taskbar at the top: no room above, so below.
+        assert_eq!(card_position((1400, 8, 1700, 40), 1400, (360, 300), screen), (1400, 48));
     }
 }
