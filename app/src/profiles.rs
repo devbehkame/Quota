@@ -228,6 +228,10 @@ mod tests {
     fn login_uses_npm_shims_and_keeps_profile_paths_out_of_the_script() {
         let dir = std::env::temp_dir().join(format!("quota's test & {}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
+        // PowerShell expands 8.3 names (CI's temp is C:\Users\RUNNER~1\...) in
+        // the child's working directory, so compare against the long form.
+        let long = std::fs::canonicalize(&dir).unwrap();
+        let dir = PathBuf::from(long.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
         let cli = cli(CodexPlan).unwrap();
         std::fs::write(dir.join("codex.ps1"), "throw 'wrong shim'").unwrap();
         std::fs::write(dir.join("codex.cmd"), "@if \"%CODEX_HOME%\"==\"%CD%\" echo %*\r\n").unwrap();
