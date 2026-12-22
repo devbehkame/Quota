@@ -65,6 +65,7 @@ pub async fn refresh(app: &AppHandle, id: &str, trigger: Trigger) -> Result<Snap
     let result = match usage_core::fetch(&state.client, &account, secret.as_deref().map(|s| s.as_str())).await {
         Ok(mut usage) => {
             crate::weekly::apply(app, &account, &mut usage).await;
+            app.history.record(id, &usage.meters, chrono::Local::now().date_naive());
             Ok(usage)
         }
         err => err,

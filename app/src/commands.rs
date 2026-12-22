@@ -2,8 +2,10 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
+use chrono::{Days, Local, Utc};
+use usage_core::providers::tokens::{LogCache, ProjectUsage};
 use usage_core::{Account, LocalDetection, ProviderKind, Snapshot};
 use zeroize::Zeroizing;
 
@@ -191,11 +193,18 @@ pub fn add_account(app: AppHandle, input: AccountInput) -> Result<AccountView, S
     Ok(view(account))
 }
 
-/// Points the CLI, and VS Code if it's linked, at a profile's folder.
-fn activate(cli: &profiles::Cli, dir: &Path, sync_vscode: bool) -> Result<(), String> {
+pub struct Switched {
+    pub accounts: Vec<AccountView>,
+    /// Why new sessions may still use another account.
+    pub warning: Option<String>,
+}
+
+/// Points the CLI, and VS Code if it's linked, at a profile's folder. Returns
+/// `false` if new terminals may not have it yet.
+fn activate(cli: &profiles::Cli, dir: &Path, sync_vscode: bool) -> Result<bool, String> {
     #[cfg(windows)]
     if sync_vscode {
-        let change = crate::vscode::Change::apply(Some(dir))?;
+        let change = crate::vscode::Change::apply(Some(&cli.value(dir)?))?;
         return cli.activate(dir).map_err(|error| change.rollback(error));
     }
     #[cfg(not(windows))]
@@ -203,7 +212,7 @@ fn activate(cli: &profiles::Cli, dir: &Path, sync_vscode: bool) -> Result<(), St
     cli.activate(dir)
 }
 
-pub async fn switch_profile(app: AppHandle, id: String) -> Result<Vec<AccountView>, String> {
+pub async fn switch_profile(app: AppHandle, id: String) -> Result<Switched, String> {
     let state = &app.state;
     let _changing = state.profile.lock().await;
     let (accounts, cli, dir, sync_vscode) = {
@@ -212,7 +221,7 @@ pub async fn switch_profile(app: AppHandle, id: String) -> Result<Vec<AccountVie
         let idx = next.accounts.iter().position(|a| a.id == id).ok_or("That account no longer exists.")?;
         let kind = next.accounts[idx].kind;
         let cli = profiles::cli(kind).ok_or("This account doesn't support CLI profiles.")?;
-        if secrets::get(&id)?.is_some() {
+        if secrets::exists(&id) {
             return Err("Token overrides only affect Quota. Choose a CLI sign-in instead.".into());
         }
         if next.accounts.iter().any(|a| a.kind == kind && a.data_path.is_none()) {
@@ -228,12 +237,32 @@ pub async fn switch_profile(app: AppHandle, id: String) -> Result<Vec<AccountVie
     };
     // Without the config lock: this tells every open window, Quota's own too, and
     // waits for the slow ones. The interface needs the lock to answer.
-    tokio::task::spawn_blocking(move || activate(&cli, &dir, sync_vscode))
-        .await
-        .unwrap_or_else(|_| Err("Something went wrong.".into()))?;
+    let warning = tokio::task::spawn_blocking(move || {
+        activate(&cli, &dir, sync_vscode).map(|noticed| switch_warning(&cli, noticed))
+    })
+    .await
+    .unwrap_or_else(|_| Err("Something went wrong.".into()))?;
     app.emit(Event::HideCard);
     widget::notify(&app);
-    Ok(accounts.into_iter().map(view).collect())
+    Ok(Switched { accounts: accounts.into_iter().map(view).collect(), warning })
+}
+
+fn switch_warning(cli: &profiles::Cli, noticed: bool) -> Option<String> {
+    if !noticed {
+        return Some(
+            "Windows Explorer is busy, so new terminals may still use the previous account. Wait a minute, or restart Explorer."
+                .into(),
+        );
+    }
+    #[cfg(windows)]
+    if let Some(name) = cli.overridden_by() {
+        return Some(format!(
+            "{name} is set in Windows' environment variables, so Claude may use that instead. Remove it to use this account."
+        ));
+    }
+    #[cfg(not(windows))]
+    let _ = cli;
+    None
 }
 
 pub async fn open_codex_vscode(app: AppHandle, id: String) -> Result<(), String> {
@@ -286,6 +315,7 @@ pub async fn update_account(
     if changed_folder {
         state.snapshots.lock().unwrap().remove(&id);
         app.weeks.forget_profile(&id);
+        app.history.forget(&id);
     }
     if let Some(s) = &input.secret {
         secrets::set(&account.id, s)?;
@@ -320,6 +350,7 @@ pub async fn remove_account(app: AppHandle, id: String) -> Result<(), String> {
     };
     state.snapshots.lock().unwrap().remove(&id);
     app.weeks.forget_logs(&id);
+    app.history.forget(&id);
     tray::update_tooltip(&app);
     app.emit(Event::Settings(settings));
     widget::sync(&app);
@@ -336,6 +367,26 @@ pub fn reorder_accounts(app: AppHandle, ids: Vec<String>) -> Result<(), String> 
 
 pub async fn refresh_account(app: AppHandle, id: String) -> Result<Snapshot, String> {
     refresh::refresh(&app, &id, refresh::Trigger::Manual).await
+}
+
+/// An account's tokens on this PC by project, over the last `days` days (today
+/// included). `None` for accounts that keep no logs here.
+pub async fn project_tokens(
+    app: AppHandle,
+    id: String,
+    days: u32,
+    cache: Arc<Mutex<LogCache>>,
+) -> Result<Option<Vec<ProjectUsage>>, String> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("QUOTA_DEMO").is_some() {
+        return Ok(crate::demo::projects(&id, days));
+    }
+    let account = app.state.account(&id)?;
+    let first = Local::now().date_naive() - Days::new(u64::from(days.saturating_sub(1)));
+    // Where the clocks change at midnight, the day starts a little later.
+    let start = (0..3).find_map(|hour| first.and_hms_opt(hour, 0, 0)?.and_local_timezone(Local).earliest());
+    let since = start.map_or_else(Utc::now, |start| start.with_timezone(&Utc));
+    Ok(crate::weekly::projects(&app, account, since, cache).await)
 }
 
 /// Checks a form before saving. For an existing account, an empty key field means
@@ -377,16 +428,17 @@ pub async fn save_settings(app: AppHandle, settings: Settings) -> Result<Setting
         settings.widget.slots.retain(|s| known.contains(&s.account_id));
         #[cfg(windows)]
         let change = if cfg.settings.sync_claude_vscode != settings.sync_claude_vscode {
-            let dir = if settings.sync_claude_vscode {
+            let value = if settings.sync_claude_vscode {
                 let account = cfg.accounts.iter()
                     .filter(|a| a.kind == ProviderKind::ClaudePlan)
                     .cloned().map(view).find(|a| a.profile_active)
                     .ok_or("Select a Claude profile before linking VS Code.")?;
-                Some(profiles::target(&account.account)?.1)
+                let (cli, dir) = profiles::target(&account.account)?;
+                Some(cli.value(&dir)?)
             } else {
                 None
             };
-            Some(crate::vscode::Change::apply(dir.as_deref())?)
+            Some(crate::vscode::Change::apply(value.as_deref())?)
         } else {
             None
         };

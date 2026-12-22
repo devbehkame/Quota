@@ -188,6 +188,12 @@ pub struct TokenUsage {
     pub share: Option<WeeklyShare>,
 }
 
+impl TokenUsage {
+    pub fn total(&self) -> u64 {
+        self.input + self.output + self.cache_read + self.cache_write
+    }
+}
+
 /// How much of a limit (weekly or session) this PC used, in percentage points.
 #[derive(Serialize, Clone, Debug, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]

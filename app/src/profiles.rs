@@ -65,30 +65,47 @@ impl Cli {
     }
 
     pub fn active(&self, path: &str) -> bool {
-        #[cfg(windows)]
-        let current = crate::registry::get_string("Environment", self.var);
-        #[cfg(not(windows))]
-        let current = self.selection_file().ok().and_then(|p| std::fs::read_to_string(p).ok());
-        let fallback = if cfg!(windows) {
-            self.default_path()
-        } else {
-            self.inherited()
-        };
-        current
-            .or_else(|| fallback.ok())
-            .is_some_and(|p| same_folder(&p, path))
+        self.selected().is_some_and(|p| same_folder(&p, path))
     }
 
+    /// The folder new sessions use.
     #[cfg(windows)]
-    pub fn activate(&self, dir: &Path) -> Result<(), String> {
+    fn selected(&self) -> Option<String> {
         use crate::registry;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
-        };
+        registry::get_string("Environment", self.var)
+            .or_else(|| registry::machine_variable(self.var))
+            .or_else(|| self.default_path().ok())
+    }
+
+    #[cfg(not(windows))]
+    fn selected(&self) -> Option<String> {
+        match self.selection_file().ok().and_then(|p| std::fs::read_to_string(p).ok()) {
+            Some(p) if p.is_empty() => self.default_path().ok(),
+            Some(p) => Some(p),
+            None => self.inherited().ok(),
+        }
+    }
+
+    /// What to set the CLI's variable to for this folder. Naming Claude's default
+    /// folder isn't the same as leaving the variable unset: Claude would then look
+    /// for ~/.claude.json (its setup and MCP servers) inside the folder. It treats
+    /// an empty value as unset.
+    pub fn value(&self, dir: &Path) -> Result<String, String> {
         let path = path_string(dir)?;
-        // Unset the override for the native default. In particular, Claude's
-        // default global metadata may live in ~/.claude.json outside the folder.
-        let ok = if same_folder(&path, &self.default_path()?) {
+        let unset = self.program == "claude" && same_folder(&path, &self.default_path()?);
+        Ok(if unset { String::new() } else { path })
+    }
+
+    /// Selects the folder for new sessions. `false` means Explorer, which starts new
+    /// terminals, hasn't noticed yet, so they'd still get the previous folder.
+    #[cfg(windows)]
+    pub fn activate(&self, dir: &Path) -> Result<bool, String> {
+        use crate::registry;
+        let path = path_string(dir)?;
+        // Unset the override for the native default (see `value`), unless that
+        // would uncover one set for the whole PC.
+        let default = same_folder(&path, &self.default_path()?);
+        let ok = if default && registry::machine_variable(self.var).is_none() {
             registry::delete_value("Environment", self.var)
         } else {
             registry::set_string("Environment", self.var, &path)
@@ -96,21 +113,15 @@ impl Cli {
         if !ok {
             return Err(format!("Windows couldn't update {} for your user.", self.var));
         }
-        // Explorer uses this notification to refresh the environment of new processes.
-        let section: Vec<u16> = "Environment".encode_utf16().chain(Some(0)).collect();
-        // SAFETY: section is a NUL-terminated UTF-16 string live through the call.
-        unsafe {
-            SendMessageTimeoutW(
-                HWND_BROADCAST,
-                WM_SETTINGCHANGE,
-                0,
-                section.as_ptr() as isize,
-                SMTO_ABORTIFHUNG,
-                250,
-                std::ptr::null_mut(),
-            );
-        }
-        Ok(())
+        Ok(notify::environment_changed())
+    }
+
+    /// A key or token in Windows' environment variables that Claude prefers to the profile's sign-in.
+    #[cfg(windows)]
+    pub fn overridden_by(&self) -> Option<&'static str> {
+        ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]
+            .into_iter()
+            .find(|name| self.program == "claude" && crate::registry::variable_exists(name))
     }
 
     #[cfg(not(windows))]
@@ -120,14 +131,96 @@ impl Cli {
 
     // Shell functions read the selected path as data on each launch (see README).
     #[cfg(not(windows))]
-    pub fn activate(&self, dir: &Path) -> Result<(), String> {
-        let path = path_string(dir)?;
+    pub fn activate(&self, dir: &Path) -> Result<bool, String> {
+        let value = self.value(dir)?;
         let file = self.selection_file()?;
         let tmp = file.with_extension(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir_all(file.parent().unwrap())
-            .and_then(|_| std::fs::write(&tmp, path))
+            .and_then(|_| std::fs::write(&tmp, value))
             .and_then(|_| std::fs::rename(&tmp, file))
+            .map(|_| true)
             .map_err(|e| format!("Could not switch profiles: {e}"))
+    }
+}
+
+/// Tells running programs that the user's environment variables changed.
+#[cfg(windows)]
+mod notify {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetShellWindow, SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, SMTO_NORMAL, WM_SETTINGCHANGE,
+    };
+
+    /// Windows drops the message if the window doesn't take it in time.
+    pub fn send(window: HWND, flags: u32, timeout_ms: u32) -> bool {
+        let section: Vec<u16> = "Environment".encode_utf16().chain(Some(0)).collect();
+        // SAFETY: section is a NUL-terminated UTF-16 string live through the call.
+        unsafe {
+            SendMessageTimeoutW(
+                window,
+                WM_SETTINGCHANGE,
+                0,
+                section.as_ptr() as isize,
+                flags,
+                timeout_ms,
+                std::ptr::null_mut(),
+            ) != 0
+        }
+    }
+
+    /// Terminals opened from the Start menu or taskbar get Explorer's copy of the
+    /// variables, which it renews when its desktop window gets this message. So wait
+    /// for that one, and tell everyone else in the background.
+    pub fn environment_changed() -> bool {
+        // SAFETY: a plain query; null when no shell is running.
+        let shell = || unsafe { GetShellWindow() };
+        let told = shell().is_null() || send(shell(), SMTO_NORMAL, 5_000);
+        std::thread::spawn(move || {
+            if !told {
+                send(shell(), SMTO_NORMAL, 60_000);
+            }
+            send(HWND_BROADCAST, SMTO_ABORTIFHUNG, 250);
+        });
+        told
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::time::{Duration, Instant};
+        use std::ptr::null_mut;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, PeekMessageW, PM_REMOVE};
+
+        /// A window whose thread does nothing for `busy`, then answers messages for a while.
+        fn busy_window(busy: Duration) -> (HWND, std::thread::JoinHandle<()>) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                let class: Vec<u16> = "STATIC".encode_utf16().chain(Some(0)).collect();
+                let null = std::ptr::null_mut();
+                // SAFETY: a hidden window of a system class, used and destroyed with this thread.
+                let window = unsafe {
+                    CreateWindowExW(0, class.as_ptr(), class.as_ptr(), 0, 0, 0, 1, 1, null, null, null, null_mut())
+                };
+                tx.send(window as isize).unwrap();
+                std::thread::sleep(busy);
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_millis(500) {
+                    // SAFETY: MSG is plain data that the call fills in.
+                    unsafe { PeekMessageW(&mut std::mem::zeroed(), null, 0, 0, PM_REMOVE) };
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            (rx.recv().unwrap() as HWND, thread)
+        }
+
+        #[test]
+        fn a_busy_window_needs_a_long_wait_to_hear_about_the_switch() {
+            let (window, thread) = busy_window(Duration::from_millis(800));
+            assert!(!window.is_null());
+            assert!(!send(window, SMTO_ABORTIFHUNG, 250), "the old wait gives up");
+            assert!(send(window, SMTO_NORMAL, 5_000), "the new one gets through");
+            thread.join().unwrap();
+        }
     }
 }
 
@@ -265,6 +358,18 @@ mod tests {
         assert!(same_folder("home/work/", "home/work"));
         assert!(!same_folder("home/work", "home/personal"));
         assert_eq!(same_folder("home/Work", "home/work"), cfg!(windows));
+    }
+
+    #[test]
+    fn only_claudes_default_folder_leaves_the_variable_empty() {
+        let claude = cli(ClaudePlan).unwrap();
+        let codex = cli(CodexPlan).unwrap();
+        let home = home().unwrap();
+        assert_eq!(claude.value(&home.join(".claude")).unwrap(), "");
+        let work = home.join("work");
+        assert_eq!(claude.value(&work).unwrap(), work.to_str().unwrap());
+        let default = home.join(".codex");
+        assert_eq!(codex.value(&default).unwrap(), default.to_str().unwrap());
     }
 
     #[test]

@@ -34,7 +34,7 @@ fn heading(label: impl Into<SharedString>, t: &Theme) -> Div {
 }
 
 /// A rounded bar, `fill` percent full.
-fn bar(fill: f64, color: Hsla, t: &Theme) -> Div {
+pub fn bar(fill: f64, color: Hsla, t: &Theme) -> Div {
     div()
         .h(px(6.))
         .rounded_full()
@@ -250,17 +250,13 @@ fn legends(entries: impl IntoIterator<Item = Stateful<Div>>) -> Div {
     div().flex().flex_wrap().gap_x(px(14.)).gap_y(px(4.)).children(entries)
 }
 
-fn total(t: &TokenUsage) -> u64 {
-    t.input + t.output + t.cache_read + t.cache_write
-}
-
 /// Tokens used in a limit window (from the local logs): the total, a bar split
 /// into input / output / cache, each part's share of the whole, and this PC's
 /// share of the limit.
 pub fn tokens_view(u: &TokenUsage, source: &str, t: &'static Theme) -> Stateful<Div> {
     let (name, limit) = if u.period == Period::Session { ("session", "5-hour session") } else { ("week", "weekly") };
     let cache = u.cache_read + u.cache_write;
-    let all = total(u);
+    let all = u.total();
     let share = |v: u64| if all > 0 { v as f64 / all as f64 * 100. } else { 0. };
     let share_text = |v: u64| match share(v) {
         p if p > 0. && p < 1. => "<1%".into(),
@@ -350,7 +346,7 @@ pub fn summary(u: &TokenUsage, with_name: bool) -> String {
         Period::Session => "Session ",
         Period::Week => "Week ",
     };
-    let mut out = format!("· {name}{} tokens", tokens(total(u)));
+    let mut out = format!("· {name}{} tokens", tokens(u.total()));
     if let Some(share) = &u.share {
         out += &format!(" · this PC {}", pct(share.this_pc));
     }

@@ -72,6 +72,32 @@ pub fn for_account(
     }
 }
 
+/// Tokens spent in one project.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectUsage {
+    /// The folder its sessions were started in. Empty when the logs don't say.
+    pub folder: String,
+    pub tokens: TokenUsage,
+}
+
+/// Like [`for_account`], from one moment on and split by project, most used
+/// first. Give it a cache of its own: one only holds the logs of its last window.
+pub fn by_project(
+    account: &Account,
+    cache: &mut LogCache,
+    since: DateTime<Utc>,
+    keep: &dyn Fn(DateTime<Utc>) -> bool,
+) -> Option<Vec<ProjectUsage>> {
+    let over = account.data_path.as_deref();
+    match account.kind {
+        ProviderKind::ClaudePlan => {
+            Some(claude_projects(cache, &super::config_dir(over, "CLAUDE_CONFIG_DIR", ".claude")?, since, keep))
+        }
+        ProviderKind::CodexPlan => Some(codex_projects(cache, &super::codex_plan::sessions_dir(over)?, since)),
+        _ => None,
+    }
+}
+
 fn empty(sinces: &[DateTime<Utc>]) -> Vec<TokenUsage> {
     sinces.iter().map(|&since| TokenUsage { since, ..Default::default() }).collect()
 }
@@ -108,6 +134,8 @@ const SEEN_TAIL: usize = 256;
 
 /// The entries of one log file, and how far it has been read.
 struct Log<T> {
+    /// The folder the tool was in when the log began.
+    folder: Option<String>,
     /// Size and write time when last read.
     stamp: Option<(u64, SystemTime)>,
     /// The end of the last whole line read, and the text just before it.
@@ -120,7 +148,7 @@ struct Log<T> {
 
 impl<T> Default for Log<T> {
     fn default() -> Self {
-        Log { stamp: None, offset: 0, tail: Vec::new(), entries: Vec::new(), unfinished: None }
+        Log { folder: None, stamp: None, offset: 0, tail: Vec::new(), entries: Vec::new(), unfinished: None }
     }
 }
 
@@ -141,7 +169,11 @@ impl<T> Log<T> {
         self.unfinished = None;
         let mut reader = BufReader::with_capacity(256 * 1024, file);
         let mut line = Vec::new();
+        let cwd = memmem::Finder::new("\"cwd\"");
         while reader.read_until(b'\n', &mut line)? > 0 {
+            if self.folder.is_none() && cwd.find(&line).is_some() {
+                self.folder = parse_folder(&line);
+            }
             let entry = needle.find(&line).and_then(|_| parse(&line));
             if line.last() != Some(&b'\n') {
                 self.unfinished = entry;
@@ -174,14 +206,14 @@ impl<T> Log<T> {
 }
 
 /// Brings `logs` up to date with the files changed since `since`, and returns
-/// their entries, file by file.
+/// what they hold, file by file.
 fn read_logs<'a, T>(
     logs: &'a mut HashMap<PathBuf, Log<T>>,
     dir: &Path,
     since: DateTime<Utc>,
     needle: &str,
     parse: fn(&[u8]) -> Option<T>,
-) -> Vec<&'a Log<T>> {
+) -> Vec<(PathBuf, &'a Log<T>)> {
     let paths = logs_since(dir, since);
     let current: HashSet<&PathBuf> = paths.iter().collect();
     logs.retain(|path, _| current.contains(path));
@@ -191,7 +223,23 @@ fn read_logs<'a, T>(
         let _ = logs.entry(path.clone()).or_default().update(path, &needle, parse);
     }
     let logs = &*logs;
-    paths.iter().filter_map(|path| logs.get(path)).collect()
+    paths.into_iter().filter_map(|path| logs.get(&path).map(|log| (path, log))).collect()
+}
+
+/// The working folder in a log line: Claude Code writes it on most lines, Codex
+/// where the session starts.
+fn parse_folder(line: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Line {
+        cwd: Option<String>,
+        payload: Option<Payload>,
+    }
+    #[derive(Deserialize)]
+    struct Payload {
+        cwd: Option<String>,
+    }
+    let v: Line = serde_json::from_slice(line).ok()?;
+    v.cwd.or(v.payload.and_then(|p| p.cwd)).filter(|folder| !folder.is_empty())
 }
 
 fn n(v: &Value) -> u64 {
@@ -261,6 +309,30 @@ fn parse_reply(line: &[u8]) -> Option<Reply> {
 /// Claude Code: `projects/**/<session>.jsonl`, one line per reply with its
 /// `message.usage`. A reply can be written more than once (streaming, resumed
 /// sessions), so each message/request pair is counted once.
+fn each_reply(
+    cache: &mut LogCache,
+    projects_dir: &Path,
+    since: DateTime<Utc>,
+    keep: &dyn Fn(DateTime<Utc>) -> bool,
+    mut count: impl FnMut(&Path, &Log<Reply>, &Reply),
+) {
+    let mut seen = HashSet::new();
+    for (path, log) in read_logs(&mut cache.claude, projects_dir, since, "\"usage\"", parse_reply) {
+        for reply in log.all() {
+            if reply.at >= since && keep(reply.at) && reply.key.is_none_or(|key| seen.insert(key)) {
+                count(&path, log, reply);
+            }
+        }
+    }
+}
+
+fn add_reply(t: &mut TokenUsage, reply: &Reply) {
+    t.input += reply.input;
+    t.output += reply.output;
+    t.cache_write += reply.cache_write;
+    t.cache_read += reply.cache_read;
+}
+
 fn claude(
     cache: &mut LogCache,
     config_dir: &Path,
@@ -268,20 +340,64 @@ fn claude(
     keep: &dyn Fn(DateTime<Utc>) -> bool,
 ) -> Vec<TokenUsage> {
     let mut out = empty(sinces);
-    let first = earliest(sinces);
-    let mut seen = HashSet::new();
-    let logs = read_logs(&mut cache.claude, &config_dir.join("projects"), first, "\"usage\"", parse_reply);
-    for reply in logs.into_iter().flat_map(Log::all) {
-        if reply.at < first || !keep(reply.at) || reply.key.is_some_and(|key| !seen.insert(key)) {
-            continue;
+    each_reply(cache, &config_dir.join("projects"), earliest(sinces), keep, |_, _, reply| {
+        out.iter_mut().filter(|t| reply.at >= t.since).for_each(|t| add_reply(t, reply));
+    });
+    out
+}
+
+/// Claude Code keeps the logs of each project in a folder named after the
+/// project's path, with everything but letters and digits replaced. A session
+/// can move to other folders, so that name says which of them the project is.
+fn claude_projects(
+    cache: &mut LogCache,
+    config_dir: &Path,
+    since: DateTime<Utc>,
+    keep: &dyn Fn(DateTime<Utc>) -> bool,
+) -> Vec<ProjectUsage> {
+    let dir = config_dir.join("projects");
+    let mut projects: HashMap<String, ProjectUsage> = HashMap::new();
+    each_reply(cache, &dir, since, keep, |path, log, reply| {
+        let within = path.strip_prefix(&dir).unwrap_or(path);
+        let name = within.iter().next().unwrap_or_default().to_string_lossy();
+        if !projects.contains_key(&*name) {
+            projects.insert(name.to_string(), no_usage(String::new(), since));
         }
-        for t in out.iter_mut().filter(|t| reply.at >= t.since) {
-            t.input += reply.input;
-            t.output += reply.output;
-            t.cache_write += reply.cache_write;
-            t.cache_read += reply.cache_read;
+        let Some(project) = projects.get_mut(&*name) else { return };
+        if let Some(folder) = log.folder.as_ref().filter(|folder| **folder != project.folder) {
+            if project.folder.is_empty() || named_after(&name, folder) {
+                project.folder.clone_from(folder);
+            }
         }
+        add_reply(&mut project.tokens, reply);
+    });
+    ranked(projects.into_values())
+}
+
+fn named_after(name: &str, folder: &str) -> bool {
+    let flat = folder.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' });
+    flat.map(|c| c.to_ascii_lowercase()).eq(name.chars().map(|c| c.to_ascii_lowercase()))
+}
+
+fn no_usage(folder: String, since: DateTime<Utc>) -> ProjectUsage {
+    ProjectUsage { folder, tokens: TokenUsage { since, ..Default::default() } }
+}
+
+/// Adds up what belongs to the same folder, most used first.
+fn ranked(parts: impl Iterator<Item = ProjectUsage>) -> Vec<ProjectUsage> {
+    let mut folders: HashMap<String, ProjectUsage> = HashMap::new();
+    for part in parts.filter(|p| p.tokens.total() > 0) {
+        let folder = part.folder.trim_start_matches(r"\\?\").trim_end_matches(['/', '\\']);
+        // Windows paths are the same whatever their case.
+        let key = if folder.contains('\\') { folder.to_lowercase() } else { folder.to_string() };
+        let whole = folders.entry(key).or_insert_with(|| no_usage(folder.into(), part.tokens.since));
+        whole.tokens.input += part.tokens.input;
+        whole.tokens.output += part.tokens.output;
+        whole.tokens.cache_write += part.tokens.cache_write;
+        whole.tokens.cache_read += part.tokens.cache_read;
     }
+    let mut out: Vec<_> = folders.into_values().collect();
+    out.sort_by(|a, b| b.tokens.total().cmp(&a.tokens.total()).then_with(|| a.folder.cmp(&b.folder)));
     out
 }
 
@@ -328,26 +444,37 @@ fn parse_total(line: &[u8]) -> Option<Total> {
 /// Codex: `sessions/YYYY/MM/DD/rollout-*.jsonl`, whose `token_count` events
 /// carry the session's running total. A session's share of the window is its
 /// last total minus the total it had when the window started.
-fn codex(cache: &mut LogCache, sessions_dir: &Path, sinces: &[DateTime<Utc>]) -> Vec<TokenUsage> {
-    let mut out = empty(sinces);
-    for session in read_logs(&mut cache.codex, sessions_dir, earliest(sinces), "token_count", parse_total) {
-        for t in &mut out {
-            // The running total just before the window began, and the last one inside it.
-            let (mut before, mut last) = ((0, 0, 0), None);
-            for total in session.all() {
-                match total.at {
-                    Some(at) if at < t.since => before = total.tokens,
-                    _ => last = Some(total.tokens),
-                }
-            }
-            if let Some(last) = last {
-                t.input += last.0.saturating_sub(before.0);
-                t.cache_read += last.1.saturating_sub(before.1);
-                t.output += last.2.saturating_sub(before.2);
-            }
+fn add_growth(t: &mut TokenUsage, session: &Log<Total>) {
+    // The running total just before the window began, and the last one inside it.
+    let (mut before, mut last) = ((0, 0, 0), None);
+    for total in session.all() {
+        match total.at {
+            Some(at) if at < t.since => before = total.tokens,
+            _ => last = Some(total.tokens),
         }
     }
+    if let Some(last) = last {
+        t.input += last.0.saturating_sub(before.0);
+        t.cache_read += last.1.saturating_sub(before.1);
+        t.output += last.2.saturating_sub(before.2);
+    }
+}
+
+fn codex(cache: &mut LogCache, sessions_dir: &Path, sinces: &[DateTime<Utc>]) -> Vec<TokenUsage> {
+    let mut out = empty(sinces);
+    for (_, session) in read_logs(&mut cache.codex, sessions_dir, earliest(sinces), "token_count", parse_total) {
+        out.iter_mut().for_each(|t| add_growth(t, session));
+    }
     out
+}
+
+fn codex_projects(cache: &mut LogCache, sessions_dir: &Path, since: DateTime<Utc>) -> Vec<ProjectUsage> {
+    let sessions = read_logs(&mut cache.codex, sessions_dir, since, "token_count", parse_total);
+    ranked(sessions.into_iter().map(|(_, session)| {
+        let mut project = no_usage(session.folder.clone().unwrap_or_default(), since);
+        add_growth(&mut project.tokens, session);
+        project
+    }))
 }
 
 #[cfg(test)]
@@ -451,6 +578,38 @@ mod tests {
     }
 
     #[test]
+    fn claude_tokens_go_to_the_project_the_session_began_in() {
+        let logs = Folder::new("claude-projects");
+        let put = |file: &str, lines: &[String]| {
+            let path = logs.0.join("projects").join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, lines.concat()).unwrap();
+        };
+        let moved = |cwd: &str| format!(r#"{{"type":"user","cwd":{cwd:?},"message":{{"content":"cwd"}}}}"#) + "\n";
+        let day = "2026-10-13T10:00:00Z";
+        // A helper's log starts in a folder the session had moved to.
+        put("d--code-shop/s/subagents/a.jsonl", &[moved(r"d:\code\shop\api"), reply("a", day)]);
+        put("d--code-shop/s.jsonl", &[moved(r"d:\code\shop"), reply("b", day), moved(r"d:\code\shop\api"), reply("c", day)]);
+        // The same folder, with its drive letter written the other way.
+        put("D--code-shop2/s.jsonl", &[moved(r"D:\code\shop2"), reply("d", day)]);
+        put("d--code-shop2-/s.jsonl", &[moved(r"d:\code\shop2\\"), reply("e", day), reply("a", day)]);
+        put("lost/s.jsonl", &[reply("f", day), reply("old", "2026-10-01T10:00:00Z")]);
+
+        let mut cache = LogCache::default();
+        for _ in 0..2 {
+            let out = claude_projects(&mut cache, &logs.0, at("2026-10-12T00:00:00Z"), &|_| true);
+            let all: u64 = out.iter().map(|p| p.tokens.input).sum();
+            assert_eq!(all, claude(&mut cache, &logs.0, &[at("2026-10-12T00:00:00Z")], &|_| true)[0].input);
+            assert_eq!(all, 60);
+            assert_eq!(out.len(), 3);
+            assert!(out.iter().any(|p| p.folder == r"d:\code\shop"));
+            assert!(out.iter().any(|p| p.folder.eq_ignore_ascii_case(r"d:\code\shop2")));
+            let lost = out.iter().find(|p| p.folder.is_empty()).unwrap();
+            assert_eq!(lost.tokens.input, 10);
+        }
+    }
+
+    #[test]
     fn a_growing_log_is_read_on_from_where_it_ended() {
         let logs = Folder::new("grow");
         let since = [at("2026-10-12T00:00:00Z")];
@@ -506,5 +665,12 @@ mod tests {
         // From 01:30: 1600→2600 input, 1400→2400 cached, 150→250 output.
         let t = &out[1];
         assert_eq!((t.input, t.cache_read, t.output), (1000, 1000, 100));
+
+        // A session goes to the folder it began in, which it says once, at the top.
+        let meta = r#"{"type":"session_meta","payload":{"cwd":"/home/me/site"}}"#.to_string() + "\n";
+        logs.write("other.jsonl", &[meta, total("2026-10-12T03:00:00Z", 9000, 0, 0)].concat());
+        let out = codex_projects(&mut cache, &logs.0, sinces[0]);
+        let got: Vec<_> = out.iter().map(|p| (p.folder.as_str(), p.tokens.total())).collect();
+        assert_eq!(got, [("/home/me/site", 9000), ("", 4200)]);
     }
 }

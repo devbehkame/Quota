@@ -13,3 +13,4 @@ mod settings;
 pub mod shell;
 mod strip;
 mod theme;
+mod usage;

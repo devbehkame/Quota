@@ -231,7 +231,7 @@ impl MainView {
     // ------------------------------------------------------------ drawing
 
     /// A dropdown with its list of (label, what picking it does).
-    fn dropdown(
+    pub(super) fn dropdown(
         &self,
         id: impl Into<SharedString>,
         width: Option<f32>,

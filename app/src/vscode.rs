@@ -18,6 +18,7 @@ fn edit(text: &str, dir: Option<&str>) -> Result<String, String> {
         ..Default::default()
     };
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let body = if body.trim().is_empty() { "{}" } else { body };
     let root = CstRootNode::parse(body, &options).map_err(|_| "Fix the JSON errors in VS Code user settings first.")?;
     let obj = root.object_value().ok_or(INVALID)?;
     if obj
@@ -66,6 +67,14 @@ fn edit(text: &str, dir: Option<&str>) -> Result<String, String> {
     })
 }
 
+/// VS Code has no settings file until a setting is changed.
+fn read(file: &Path) -> std::io::Result<String> {
+    match fs::read_to_string(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        other => other,
+    }
+}
+
 /// Write only if the editor hasn't changed the file since we parsed it. Avoid
 /// sending any other extension settings (which can contain secrets) to the UI.
 fn replace(file: &Path, before: &str, after: &str) -> Result<(), String> {
@@ -78,7 +87,7 @@ fn replace(file: &Path, before: &str, after: &str) -> Result<(), String> {
         out.write_all(after.as_bytes())
             .map_err(|_| "Cannot save VS Code user settings.")?;
         drop(out);
-        if fs::read_to_string(file).ok().as_deref() != Some(before) {
+        if read(file).ok().as_deref() != Some(before) {
             return Err("VS Code settings changed during the switch. Try again.".into());
         }
         fs::rename(&tmp, file).map_err(|_| "Cannot replace VS Code user settings.".to_string())
@@ -96,16 +105,18 @@ pub struct Change {
 }
 
 impl Change {
-    pub fn apply(dir: Option<&Path>) -> Result<Self, String> {
+    /// Sets the variable for Claude in VS Code (see `Cli::value`), or removes it.
+    pub fn apply(value: Option<&str>) -> Result<Self, String> {
         let file = PathBuf::from(std::env::var_os("APPDATA").ok_or("Missing Windows application data folder.")?)
             .join("Code/User/settings.json");
         if file.is_symlink() {
             return Err("VS Code settings are symlinked. Set the Claude folder manually.".into());
         }
-        let before =
-            fs::read_to_string(&file).map_err(|_| "Open VS Code and save your user settings before linking Claude.")?;
-        let path = dir.map(|p| p.to_str().ok_or("Invalid Claude folder.")).transpose()?;
-        let after = edit(&before, path)?;
+        if value.is_some() && !file.parent().is_some_and(Path::is_dir) {
+            return Err("Open VS Code once before linking Claude.".into());
+        }
+        let before = read(&file).map_err(|_| "Cannot read VS Code user settings.")?;
+        let after = edit(&before, value)?;
         replace(&file, &before, &after)?;
         Ok(Self { file, before, after })
     }
@@ -153,6 +164,20 @@ mod tests {
         ] {
             assert!(edit(bad, Some("work")).is_err());
         }
+    }
+
+    #[test]
+    fn starts_a_missing_or_empty_settings_file_and_accepts_the_default_folder() {
+        for text in ["", "\u{feff}", " \r\n"] {
+            assert!(edit(text, Some(r"C:\work")).unwrap().contains(VAR));
+            assert_eq!(edit(text, None).unwrap(), text);
+        }
+        let file = std::env::temp_dir().join(format!("quota-{}.json", uuid::Uuid::new_v4()));
+        assert_eq!(read(&file).unwrap(), "");
+        replace(&file, "", &edit("", Some("")).unwrap()).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&read(&file).unwrap()).unwrap();
+        assert_eq!(saved[KEY][0]["value"], "");
+        fs::remove_file(file).unwrap();
     }
 
     #[test]

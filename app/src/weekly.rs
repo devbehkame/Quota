@@ -16,7 +16,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 use crate::app::AppHandle;
 use usage_core::providers::claude_plan::credentials_path;
-use usage_core::providers::tokens::{self, LogCache, Login};
+use usage_core::providers::tokens::{self, LogCache, Login, ProjectUsage};
 use usage_core::weekly::{self, Track};
 use usage_core::{Account, Meter, Period, ProviderKind, Usage};
 
@@ -30,11 +30,11 @@ pub struct Weeks {
     logs: Mutex<HashMap<String, Arc<Mutex<LogCache>>>>,
 }
 
-fn read_json<T: serde::de::DeserializeOwned + Default>(path: &PathBuf) -> T {
+pub fn read_json<T: serde::de::DeserializeOwned + Default>(path: &PathBuf) -> T {
     std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
-fn write_json(path: &PathBuf, value: &impl Serialize) {
+pub fn write_json(path: &PathBuf, value: &impl Serialize) {
     let Ok(json) = serde_json::to_vec(value) else { return };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -78,6 +78,11 @@ impl Weeks {
         if logins.remove(id).is_some() {
             write_json(&self.logins_path, &*logins);
         }
+    }
+
+    /// The sign-ins seen for this account, oldest first.
+    fn logins_of(&self, id: &str) -> Vec<Login> {
+        self.logins.lock().unwrap().get(id).cloned().unwrap_or_default()
     }
 
     /// Notes who is signed in to Claude Code for this account; returns the sign-ins seen.
@@ -182,6 +187,29 @@ pub async fn apply(app: &AppHandle, account: &Account, usage: &mut Usage) {
     if out.iter().any(|c| weekly::units(c) > 0.0) {
         usage.tokens = out;
     }
+}
+
+/// The account's tokens on this PC since `since`, by project; `None` when it
+/// keeps no logs here. `cache` makes asking again cheap. Which replies count as
+/// this account's is decided as in [`apply`].
+pub async fn projects(
+    app: &AppHandle,
+    account: Account,
+    since: DateTime<Utc>,
+    cache: Arc<Mutex<LogCache>>,
+) -> Option<Vec<ProjectUsage>> {
+    let split = app.state.config.lock().unwrap().settings.split_claude_logins;
+    let email = app.state.snapshots.lock().unwrap().get(&account.id)
+        .and_then(|s| s.usage.as_ref()?.signed_in_as.clone())
+        .filter(|_| split && account.kind == ProviderKind::ClaudePlan);
+    let only = email.map(|email| (app.weeks.logins_of(&account.id), email));
+    tokio::task::spawn_blocking(move || {
+        let keep = |ts| only.as_ref().is_none_or(|(l, e)| tokens::made_by(l, e, ts));
+        tokens::by_project(&account, &mut cache.lock().unwrap(), since, &keep)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 
 use std::sync::LazyLock;
 
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Local, NaiveDate, Utc};
 use usage_core::{Meter, Unit};
 
 /// How this PC writes numbers and times.
@@ -92,6 +92,25 @@ fn day(t: &DateTime<Local>) -> String {
         return s;
     }
     t.format(if LOCALE.month_first { "%a, %b %-d" } else { "%a, %-d %b" }).to_string()
+}
+
+/// A date without a year, e.g. "Oct 24".
+pub fn short_day(date: NaiveDate) -> String {
+    #[cfg(windows)]
+    if let Some(s) = noon(date).and_then(|t| win::date(&t, if LOCALE.month_first { "MMM d" } else { "d MMM" })) {
+        return s;
+    }
+    date.format(if LOCALE.month_first { "%b %-d" } else { "%-d %b" }).to_string()
+}
+
+/// With its weekday, e.g. "Fri, Oct 24".
+pub fn day_name(date: NaiveDate) -> String {
+    noon(date).map_or_else(|| short_day(date), |t| day(&t))
+}
+
+/// A moment that every day has, whatever its clocks do.
+fn noon(date: NaiveDate) -> Option<DateTime<Local>> {
+    date.and_hms_opt(12, 0, 0)?.and_local_timezone(Local).earliest()
 }
 
 /// "12345.678" as "12,345.68" (with this PC's separators).

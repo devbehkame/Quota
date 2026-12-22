@@ -14,7 +14,7 @@ use usage_core::Snapshot;
 use crate::commands::AppState;
 use crate::config::Settings;
 use crate::updater::{UpdateStatus, UpdaterState};
-use crate::{config, instance, refresh, rename, startup, tray, ui, updater, weekly};
+use crate::{config, history, instance, refresh, rename, startup, tray, ui, updater, weekly};
 
 /// Names the config folder and saved keys. Never change it: existing installs rely on it.
 pub const ID: &str = "com.usagecheck.app";
@@ -51,6 +51,7 @@ pub struct Inner {
     events: UnboundedSender<Event>,
     pub state: AppState,
     pub weeks: weekly::Weeks,
+    pub history: history::History,
     pub updater: UpdaterState,
     #[cfg(windows)]
     pub widget: crate::widget::WidgetState,
@@ -121,6 +122,7 @@ pub fn run() {
         runtime: runtime.handle().clone(),
         events,
         weeks: weekly::Weeks::load(dir.join("weekly.json")),
+        history: history::History::load(dir.join("history.json")),
         state: AppState {
             client: usage_core::http_client(),
             config: Mutex::new(config::load(&config_path)),

@@ -27,6 +27,7 @@ use super::format::ago;
 use super::meters;
 use super::providers::{provider, Provider};
 use super::theme::{halo, tabular, ui_font, Theme, RADIUS, RADIUS_LG, RADIUS_SM};
+use super::usage::UsagePage;
 use crate::app::AppHandle;
 use crate::commands::{self, AccountInput, AccountView, AppView};
 use crate::config::Settings;
@@ -141,6 +142,8 @@ pub struct MainView {
     panels: Panels,
     panel_moves: HashMap<String, (PanelMove, Instant)>,
     spots: RefCell<HashMap<SharedString, Spot>>,
+    /// The usage page, when it's shown instead of the cards.
+    pub(super) usage: Option<UsagePage>,
     pub(super) page_scroll: ScrollHandle,
     pub(super) dialog_scroll: ScrollHandle,
     scroll_drag: Option<ScrollDrag>,
@@ -197,6 +200,7 @@ impl MainView {
             panels: panels.and_then(|p| serde_json::from_str(&p).ok()).unwrap_or_default(),
             panel_moves: HashMap::new(),
             spots: Default::default(),
+            usage: None,
             page_scroll: ScrollHandle::new(),
             dialog_scroll: ScrollHandle::new(),
             scroll_drag: None,
@@ -217,7 +221,9 @@ impl MainView {
     }
 
     pub fn on_snapshot(&mut self, s: Snapshot, cx: &mut Context<Self>) {
+        let id = s.account_id.clone();
         self.merge(s);
+        self.usage_changed(&id, cx);
         cx.notify();
     }
 
@@ -263,6 +269,7 @@ impl MainView {
                     }
                 }
                 Some(("edit", id)) => this.open_edit(id, window, cx),
+                Some(("usage", id)) => this.open_usage(Some(id), window, cx),
                 _ => {}
             });
         })
@@ -274,6 +281,7 @@ impl MainView {
         self.popup = None;
         self.tip = None;
         self.dialog = None;
+        self.usage = None;
         self.drag = None;
         self.scroll_drag = None;
         self.toasts.clear();
@@ -365,8 +373,8 @@ impl MainView {
         let a = a.clone();
         self.run(commands::switch_profile(self.app.clone(), a.id.clone()), cx, move |this, result, cx| {
             this.switching = None;
-            let updated = match result {
-                Ok(accounts) => accounts,
+            let commands::Switched { accounts: updated, warning } = match result {
+                Ok(switched) => switched,
                 Err(e) => return this.toast(e, true, cx),
             };
             let Some(state) = &mut this.state else { return };
@@ -376,16 +384,20 @@ impl MainView {
                 }
             }
             let cli = cli_name(a.kind).unwrap_or_default();
-            let settings = &state.settings;
+            let warned = warning.is_some();
+            if let Some(warning) = warning {
+                this.toast(format!("{} selected. {warning}", a.label), true, cx);
+            }
+            let Some(settings) = this.state.as_ref().map(|s| &s.settings) else { return };
             if cfg!(windows) && a.kind == ProviderKind::CodexPlan && settings.open_codex_vscode {
                 this.open_codex(&a, true, cx);
-            } else {
+            } else if !warned {
                 let message = if !cfg!(windows) {
                     format!("{} selected. Launch {cli} with the Quota shell function.", a.label)
                 } else if a.kind == ProviderKind::ClaudePlan && settings.sync_claude_vscode {
-                    format!("{} selected. Start a new Claude chat in VS Code.", a.label)
+                    format!("{} selected. Start a new Claude chat in VS Code, or Claude in a new terminal.", a.label)
                 } else {
-                    format!("{} selected. Start {cli} in a new terminal.", a.label)
+                    format!("{} selected. Close open terminals, then start {cli} in a new one.", a.label)
                 };
                 this.toast(message, false, cx);
             }
@@ -443,8 +455,10 @@ impl MainView {
     pub(super) fn toast(&mut self, message: impl Into<SharedString>, error: bool, cx: &mut Context<Self>) {
         let id = self.next_toast;
         self.next_toast += 1;
-        self.toasts.push(Toast { id, message: message.into(), error, leaving: false });
-        let stay = Duration::from_millis(if error { 6000 } else { 2800 });
+        let message = message.into();
+        let long = message.len() > 50;
+        self.toasts.push(Toast { id, message, error, leaving: false });
+        let stay = Duration::from_millis(if error || long { 6000 } else { 2800 });
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(stay).await;
             let _ = this.update(cx, |this, cx| {
@@ -838,6 +852,12 @@ impl MainView {
                                 .tooltip(tip("Refresh all (Ctrl+R)", t))
                                 .on_click(cx.listener(|this, _, _, _| this.refresh_all())),
                         )
+                        .child(
+                            icon_button("usage", "chart", 18., false, at)
+                                .aria_label("Usage history")
+                                .tooltip(tip("Usage history", t))
+                                .on_click(cx.listener(|this, _, window, cx| this.open_usage(None, window, cx))),
+                        )
                     })
                     .child(
                         icon_button("settings", "settings", 18., false, at)
@@ -1147,9 +1167,16 @@ impl MainView {
             let label = text(11., if linked { "CLI + VS Code" } else { "CLI active" });
             let pill = tinted(empty_pill(t), t.good).h(px(24.)).px(px(9.)).gap(px(4.)).ml(gap);
             let pill = pill.child(icon("check", 12., t.good)).child(label);
+            let limits = if !cfg!(windows) {
+                " Needs the shell function in the README."
+            } else if a.account.kind == ProviderKind::ClaudePlan && !linked {
+                " Open terminals and VS Code keep their account. To include VS Code, turn on its sync in Settings."
+            } else {
+                " Open terminals keep their account."
+            };
             return Some(
                 pill.id("active")
-                    .tooltip(tip(format!("Selected folder for new sessions: {path}"), t))
+                    .tooltip(tip(format!("Selected folder for new sessions: {path}.{limits}"), t))
                     .into_any_element(),
             );
         }
@@ -1178,6 +1205,7 @@ impl MainView {
         };
         let mut items = vec![
             item("Refresh", |this, a, _, cx| this.refresh_one(&a.account.id, cx)),
+            item("Usage history", |this, a, window, cx| this.open_usage(Some(&a.account.id), window, cx)),
             item("Edit", |this, a, window, cx| this.open_edit(&a.account.id, window, cx)),
         ];
         if cli_name(a.account.kind).is_some() {
@@ -1542,6 +1570,8 @@ impl MainView {
             "tab" if !ctrl => window.focus_next(cx),
             "escape" if self.popup.is_some() => self.close_popup(window, cx),
             "escape" if self.dialog.is_some() => self.close_dialog(window, cx),
+            "escape" if self.usage.is_some() => self.close_usage(window, cx),
+            "left" if m.alt && self.usage.is_some() && self.dialog.is_none() => self.close_usage(window, cx),
             "f5" => self.refresh_all(),
             "r" if ctrl => self.refresh_all(),
             "n" if ctrl && self.dialog.is_none() => self.open_picker(window, cx),
@@ -1679,18 +1709,24 @@ impl Render for MainView {
         }
         let topbar_spot = self.spot(&"topbar".into());
         let topbar_height = f32::from(topbar_spot.get().size.height);
-        let bar = self.scrollbar("page-bar", &self.page_scroll, topbar_height, t.bg, t, cx);
+        let scroll = self.usage.as_ref().map_or(&self.page_scroll, |usage| &usage.scroll).clone();
+        let bar = self.scrollbar("page-bar", &scroll, topbar_height, t.bg, t, cx);
         let width = full - if bar.is_some() { 10. } else { 0. };
 
         let page = self.state.as_ref().map(|state| {
-            let topbar = self.topbar(state, narrow, at, cx).relative().child(mark(&topbar_spot));
-            let accounts = state.accounts.clone();
-            (topbar, if accounts.is_empty() { Err(self.empty(state, at, cx)) } else { Ok(accounts) })
+            let (topbar, content) = if let Some(usage) = &self.usage {
+                (self.usage_topbar(narrow, at, cx), Err(self.usage_view(usage, narrow, at, cx)))
+            } else if state.accounts.is_empty() {
+                (self.topbar(state, narrow, at, cx), Err(self.empty(state, at, cx).into_any_element()))
+            } else {
+                (self.topbar(state, narrow, at, cx), Ok(state.accounts.clone()))
+            };
+            (topbar.relative().child(mark(&topbar_spot)), content)
         });
         let page = page.map(|(topbar, content)| {
             let content = match content {
-                Ok(accounts) => self.grid(&accounts, width, narrow, at, window, cx),
-                Err(empty) => empty,
+                Ok(accounts) => self.grid(&accounts, width, narrow, at, window, cx).into_any_element(),
+                Err(other) => other,
             };
             div().flex_1().min_w_0().h_full().flex().flex_col().child(topbar).child(
                 div()
@@ -1704,7 +1740,7 @@ impl Render for MainView {
                             .flex()
                             .flex_col()
                             .overflow_y_scroll()
-                            .track_scroll(&self.page_scroll)
+                            .track_scroll(&scroll)
                             .on_scroll(cx.listener(|this, _, _, cx| {
                                 if this.tip.take().is_some() {
                                     cx.notify();
@@ -1712,7 +1748,7 @@ impl Render for MainView {
                             }))
                             .child(content),
                     )
-                    .child(watch(&self.page_scroll, cx)),
+                    .child(watch(&scroll, cx)),
             )
         });
 

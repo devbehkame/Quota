@@ -57,7 +57,7 @@ Windows sign-in windows for Claude, Codex and GitHub try PowerShell 7 first, the
 3. Complete the CLI's sign-in, click **Test connection**, then **Add account**. Each card continues to track its own folder.
 4. Click **Switch** on the desired card. **CLI active** marks the selected folder for new sessions. Claude and Codex switch independently. A Claude access token override is only for monitoring and cannot switch the CLI.
 
-On Windows, Switch updates the current user's `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. Start the CLI in a fresh terminal from the Start menu. Already running terminals and editors can retain their old environment until fully restarted. Selecting the standard `~/.claude` or `~/.codex` folder clears that user override. If you already use a custom location, add it as a card before switching so you can return to it.
+On Windows, Switch updates the current user's `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. Start the CLI in a fresh terminal from the Start menu. Already running terminals and editors can retain their old environment until fully restarted. Quota warns you if Explorer was too busy to pick up the change, or if a variable such as `ANTHROPIC_API_KEY` would override the selected Claude account. Selecting the standard `~/.claude` or `~/.codex` folder clears that user override. If you already use a custom location, add it as a card before switching so you can return to it.
 
 Each folder has its own settings and history. Quota leaves the CLI's login files in place. Removing a card leaves its folder and the current selection unchanged. To return to the default, switch back to that card before removing a custom profile.
 
@@ -85,6 +85,8 @@ claude() (
   if [ -f "$file" ]; then
     CLAUDE_CONFIG_DIR=$(cat "$file") || exit 1
     export CLAUDE_CONFIG_DIR
+    # Empty means the default account, which needs the variable unset.
+    [ -n "$CLAUDE_CONFIG_DIR" ] || unset CLAUDE_CONFIG_DIR
   fi
   command claude "$@"
 )
@@ -134,6 +136,7 @@ Until the signing secrets exist, builds still run and produce installers, but no
 - Requests are paced so providers aren't hammered. Automatic checks never ask one account more than once a minute, a repeat **Refresh** click within 20 seconds reuses the last result, and if a provider says "too many requests", Quota keeps showing the last numbers and waits 5 minutes (doubling up to 30) before asking again.
 - Auto-refresh (off, or every 1–60 min) runs in the background, so the tray and taskbar widget stay current even when the window is closed to the tray. There's also a refresh of anything older than a minute when you bring the window back. Ctrl+R / F5 refreshes now.
 - **Taskbar widget:** your chosen accounts sit on the taskbar next to the clock, each as its icon plus how much is left (e.g. `C 65%  G 88%`), coloured green, amber or red. In Settings → Taskbar widget, add as many slots as you like (up to 8) and pick an account for each, showing either its tightest limit or a specific gauge. The same account can appear twice (e.g. Claude's weekly limit). It sits in free taskbar space next to the clock and moves aside so it never covers your app buttons; if the taskbar is full, it floats just above the clock. Click it to open Quota, or drag it anywhere; "Dock to clock" puts it back. It hides while a full-screen app or game is in front, follows the taskbar's light or dark colour, and can also be toggled from the tray menu.
+- **Usage history:** the chart button at the top (or **Usage history** in a card's menu) opens a page with the last 7 or 30 days of an account: how much of each limit was used each day, and which days reached it. For Claude and ChatGPT plans it also shows which projects your tokens on this PC went to, from the Claude Code and Codex logs. The services don't report past limits, so Quota notes them at each refresh, in `history.json` next to its settings, from the first version with this page on.
 - Drag any card to reorder the dashboard; the order is remembered.
 - **Active profiles** in Settings → Taskbar widget follow the **Switch** button. Pick **Active Claude** or **Active Codex** to keep the same gauge as you switch, or pick a named account to keep it fixed. Existing slots follow automatically unless they compare different accounts from the same provider or use a manual token.
 - **Hover card:** rest the pointer on a widget item to see that account's full card, with every limit, its reset time and notes, just like in the app.

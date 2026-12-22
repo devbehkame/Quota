@@ -4,10 +4,11 @@
 //! the account that is still loading, and "empty" all of them.
 //!
 //! `QUOTA_THEME` is "light" or "dark"; `QUOTA_SHOW` opens a screen at start:
-//! "settings", "picker", "add:" and a provider's name, or "edit:" and an account's id.
+//! "settings", "picker", "add:" and a provider's name, or "edit:" or "usage:" and an account's id.
 //! `QUOTA_WIDGET` is where the widget goes, as "x,y", or "dock".
 
-use chrono::{Duration, TimeZone, Utc};
+use chrono::{Days, Duration, Local, TimeZone, Utc};
+use usage_core::providers::tokens::ProjectUsage;
 use usage_core::{
     Account, LimitReset, LimitResets, Meter, Period, ProviderKind, Snapshot, TokenUsage, Unit, Usage, WeeklyShare,
 };
@@ -148,9 +149,41 @@ pub fn fill(app: &AppHandle) {
         snapshots.insert(a.id.clone(), Snapshot { account_id: a.id, fetched_at, usage, error });
     }
     drop(snapshots);
+    fill_history(app);
     if let Ok(path) = std::env::var("QUOTA_DUMP") {
         app.spawn(dump(app.clone(), path));
     }
+}
+
+/// A month of limits: two that fill up and start again, and one that's new.
+fn fill_history(app: &AppHandle) {
+    let today = Local::now().date_naive();
+    let levels = |days: u64, gauges: &[(&str, &dyn Fn(u64) -> f64)]| {
+        (0..days)
+            // The PC was off for a weekend.
+            .filter(|ago| !(16..18).contains(ago))
+            .map(|ago| (today - Days::new(ago), gauges.iter().map(|(name, at)| (name.to_string(), at(ago))).collect()))
+            .collect()
+    };
+    let session = |ago: u64| [38., 64., 100., 81., 22., 47., 93., 100., 12., 55.][ago as usize % 10];
+    let week = |ago: u64| [71., 58., 41., 23., 100., 96., 79., 60., 44., 31., 17., 88., 74., 52.][ago as usize % 14];
+    let opus = |ago: u64| f64::min(week(ago) * 1.3, 100.);
+    app.history.fill("claude", levels(30, &[("Session (5h)", &session), ("Weekly", &week), ("Weekly (Opus)", &opus)]));
+    app.history.fill("chatgpt", levels(3, &[("5-hour limit", &session), ("Weekly limit", &|ago| 45. - 14. * ago as f64)]));
+}
+
+pub fn projects(id: &str, days: u32) -> Option<Vec<ProjectUsage>> {
+    let folders: &[&str] = match id {
+        "claude" => &[
+            r"C:\code\quota", r"C:\code\website", r"C:\work\shop\api", r"C:\code\weather\api", r"C:\code\notes", r"C:\code\games",
+            r"C:\code\a-project-with-quite-a-long-name-that-has-to-fit", r"C:\code\scripts", r"C:\code\blog", "",
+        ],
+        "chatgpt" => &[r"C:\code\website", r"C:\code\quota"],
+        _ => return None,
+    };
+    let scale = |n: usize| u64::from(days) * 16 / (1 + n as u64 * n as u64 / 2) / 7;
+    let project = |(n, folder): (usize, &&str)| ProjectUsage { folder: folder.to_string(), tokens: tokens(Period::Week, scale(n).max(1), None) };
+    Some(folders.iter().enumerate().map(project).collect())
 }
 
 /// Saves what's shown as JSON, to compare with another version of the interface.

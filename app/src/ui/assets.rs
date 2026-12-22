@@ -89,5 +89,6 @@ const ICONS: &[(&str, &str)] = &[
     ("external", r##"<path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>"##),
     ("arrowLeft", r##"<path d="M19 12H5M12 19l-7-7 7-7"/>"##),
     ("chevron", r##"<path d="m6 9 6 6 6-6"/>"##),
+    ("chart", r##"<path d="M5 20v-7M12 20V4M19 20v-11"/>"##),
     ("gauge", r##"<path d="M12 14l4-4"/><path d="M3.3 17a10 10 0 1 1 17.4 0"/>"##),
 ];

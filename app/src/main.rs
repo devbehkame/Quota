@@ -8,6 +8,7 @@ mod commands;
 mod config;
 #[cfg(debug_assertions)]
 mod demo;
+mod history;
 mod instance;
 mod profiles;
 mod refresh;

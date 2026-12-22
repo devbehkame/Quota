@@ -62,6 +62,8 @@ fn account_email(over: Option<&str>) -> Option<String> {
     // A sibling profile must never inherit the default account's identity.
     if let Some(home) = dirs::home_dir().filter(|h| dir == h.join(".claude")) {
         files.push(home.join(".claude.json"));
+        // Both can exist; the one Claude Code no longer uses can name an old sign-in.
+        files.sort_by_key(|f| std::cmp::Reverse(f.metadata().and_then(|m| m.modified()).ok()));
     }
     files.iter().find_map(|f| parse_account_email(&std::fs::read_to_string(f).ok()?))
 }
