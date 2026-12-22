@@ -105,18 +105,21 @@ pub struct Change {
 }
 
 impl Change {
-    /// Sets the variable for Claude in VS Code (see `Cli::value`), or removes it.
-    pub fn apply(value: Option<&str>) -> Result<Self, String> {
+    /// Sets the folder for Claude in VS Code, or removes the setting. The extension
+    /// ignores anything but a full path and falls back to the folder VS Code started
+    /// with, so the default folder has to be named too, not left empty.
+    pub fn apply(dir: Option<&Path>) -> Result<Self, String> {
+        let value = dir.map(crate::profiles::path_string).transpose()?;
         let file = PathBuf::from(std::env::var_os("APPDATA").ok_or("Missing Windows application data folder.")?)
             .join("Code/User/settings.json");
         if file.is_symlink() {
             return Err("VS Code settings are symlinked. Set the Claude folder manually.".into());
         }
-        if value.is_some() && !file.parent().is_some_and(Path::is_dir) {
+        if dir.is_some() && !file.parent().is_some_and(Path::is_dir) {
             return Err("Open VS Code once before linking Claude.".into());
         }
         let before = read(&file).map_err(|_| "Cannot read VS Code user settings.")?;
-        let after = edit(&before, value)?;
+        let after = edit(&before, value.as_deref())?;
         replace(&file, &before, &after)?;
         Ok(Self { file, before, after })
     }
@@ -167,17 +170,27 @@ mod tests {
     }
 
     #[test]
-    fn starts_a_missing_or_empty_settings_file_and_accepts_the_default_folder() {
+    fn starts_a_missing_or_empty_settings_file() {
         for text in ["", "\u{feff}", " \r\n"] {
             assert!(edit(text, Some(r"C:\work")).unwrap().contains(VAR));
             assert_eq!(edit(text, None).unwrap(), text);
         }
         let file = std::env::temp_dir().join(format!("quota-{}.json", uuid::Uuid::new_v4()));
         assert_eq!(read(&file).unwrap(), "");
-        replace(&file, "", &edit("", Some("")).unwrap()).unwrap();
+        replace(&file, "", &edit("", Some(r"C:\work")).unwrap()).unwrap();
         let saved: serde_json::Value = serde_json::from_str(&read(&file).unwrap()).unwrap();
-        assert_eq!(saved[KEY][0]["value"], "");
+        assert_eq!(saved[KEY][0]["value"], r"C:\work");
         fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn never_writes_an_empty_folder_which_the_extension_would_ignore() {
+        assert!(crate::profiles::path_string(Path::new("")).is_err());
+        let claude = crate::profiles::cli(usage_core::ProviderKind::ClaudePlan).unwrap();
+        let default = PathBuf::from(claude.default_path().unwrap());
+        let path = crate::profiles::path_string(&default).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&edit("{}", Some(&path)).unwrap()).unwrap();
+        assert!(Path::new(saved[KEY][0]["value"].as_str().unwrap()).is_absolute());
     }
 
     #[test]

@@ -37,7 +37,7 @@ pub fn same_folder(a: &str, b: &str) -> bool {
         || (cfg!(windows) && Path::new(&a.to_ascii_lowercase()) == Path::new(&b.to_ascii_lowercase()))
 }
 
-fn path_string(dir: &Path) -> Result<String, String> {
+pub fn path_string(dir: &Path) -> Result<String, String> {
     let path = dir.to_str().ok_or("The profile path must be valid Unicode.")?;
     if !dir.is_absolute() || path.len() > 1024 || path.chars().any(char::is_control) {
         return Err("Choose a full profile folder path without control characters.".into());
@@ -89,7 +89,8 @@ impl Cli {
     /// What to set the CLI's variable to for this folder. Naming Claude's default
     /// folder isn't the same as leaving the variable unset: Claude would then look
     /// for ~/.claude.json (its setup and MCP servers) inside the folder. It treats
-    /// an empty value as unset.
+    /// an empty value as unset. (Its VS Code extension doesn't: see `vscode::Change`.)
+    #[cfg(any(test, not(windows)))]
     pub fn value(&self, dir: &Path) -> Result<String, String> {
         let path = path_string(dir)?;
         let unset = self.program == "claude" && same_folder(&path, &self.default_path()?);
@@ -102,7 +103,8 @@ impl Cli {
     pub fn activate(&self, dir: &Path) -> Result<bool, String> {
         use crate::registry;
         let path = path_string(dir)?;
-        // Unset the override for the native default (see `value`), unless that
+        // Unset the override for the native default, so Claude keeps using
+        // ~/.claude.json outside the folder, unless that
         // would uncover one set for the whole PC.
         let default = same_folder(&path, &self.default_path()?);
         let ok = if default && registry::machine_variable(self.var).is_none() {

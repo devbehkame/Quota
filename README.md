@@ -65,6 +65,8 @@ Each folder has its own settings and history. Quota leaves the CLI's login files
 
 Select your Claude card and turn on **Settings → Sync Claude with VS Code**. Quota sets the `CLAUDE_CONFIG_DIR` entry in `claudeCode.environmentVariables` in the standard VS Code user settings file, `%APPDATA%\Code\User\settings.json`. It applies the current selection immediately and updates it on each Claude switch. Turning sync off removes this override.
 
+The extension only accepts a full folder path here, so the standard `~/.claude` folder is written out too. With it set, Claude in VS Code keeps its setup and user-level MCP servers in `~/.claude/.claude.json`, while the CLI uses `~/.claude.json`. Add any MCP servers you use in both places.
+
 Start a **new Claude chat** after switching. Existing chats may continue on the previous account. The card badge indicates the selected configuration. Check the account in the extension before sending a message. This integration targets local VS Code with the default settings profile. It does not configure Codex, WSL, Remote SSH or VS Code Insiders.
 
 ### Codex in VS Code on Windows

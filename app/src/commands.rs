@@ -204,7 +204,7 @@ pub struct Switched {
 fn activate(cli: &profiles::Cli, dir: &Path, sync_vscode: bool) -> Result<bool, String> {
     #[cfg(windows)]
     if sync_vscode {
-        let change = crate::vscode::Change::apply(Some(&cli.value(dir)?))?;
+        let change = crate::vscode::Change::apply(Some(dir))?;
         return cli.activate(dir).map_err(|error| change.rollback(error));
     }
     #[cfg(not(windows))]
@@ -428,17 +428,16 @@ pub async fn save_settings(app: AppHandle, settings: Settings) -> Result<Setting
         settings.widget.slots.retain(|s| known.contains(&s.account_id));
         #[cfg(windows)]
         let change = if cfg.settings.sync_claude_vscode != settings.sync_claude_vscode {
-            let value = if settings.sync_claude_vscode {
+            let dir = if settings.sync_claude_vscode {
                 let account = cfg.accounts.iter()
                     .filter(|a| a.kind == ProviderKind::ClaudePlan)
                     .cloned().map(view).find(|a| a.profile_active)
                     .ok_or("Select a Claude profile before linking VS Code.")?;
-                let (cli, dir) = profiles::target(&account.account)?;
-                Some(cli.value(&dir)?)
+                Some(profiles::target(&account.account)?.1)
             } else {
                 None
             };
-            Some(crate::vscode::Change::apply(value.as_deref())?)
+            Some(crate::vscode::Change::apply(dir.as_deref())?)
         } else {
             None
         };
