@@ -128,6 +128,7 @@ pub fn run() {
             snapshots: Mutex::new(HashMap::new()),
             locks: Default::default(),
             pace: Default::default(),
+            profile: Default::default(),
         },
         updater: UpdaterState::default(),
         #[cfg(windows)]

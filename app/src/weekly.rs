@@ -10,13 +10,13 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 use crate::app::AppHandle;
 use usage_core::providers::claude_plan::credentials_path;
-use usage_core::providers::tokens::{self, Login};
+use usage_core::providers::tokens::{self, LogCache, Login};
 use usage_core::weekly::{self, Track};
 use usage_core::{Account, Meter, Period, ProviderKind, Usage};
 
@@ -26,6 +26,8 @@ pub struct Weeks {
     logins_path: PathBuf,
     /// account id -> the Claude Code sign-ins seen for its folder, oldest first.
     logins: Mutex<HashMap<String, Vec<Login>>>,
+    /// account id -> what its logs held, so a refresh only reads what's new.
+    logs: Mutex<HashMap<String, Arc<Mutex<LogCache>>>>,
 }
 
 fn read_json<T: serde::de::DeserializeOwned + Default>(path: &PathBuf) -> T {
@@ -49,6 +51,7 @@ impl Weeks {
         Weeks {
             tracks: Mutex::new(read_json(&path)),
             logins: Mutex::new(read_json(&logins_path)),
+            logs: Default::default(),
             path,
             logins_path,
         }
@@ -58,7 +61,13 @@ impl Weeks {
         write_json(&self.path, tracks);
     }
 
+    /// Frees what's remembered of an account's logs.
+    pub fn forget_logs(&self, id: &str) {
+        self.logs.lock().unwrap().remove(id);
+    }
+
     pub fn forget_profile(&self, id: &str) {
+        self.forget_logs(id);
         let mut tracks = self.tracks.lock().unwrap();
         for window in &WINDOWS {
             tracks.remove(&format!("{id}{}", window.key));
@@ -145,8 +154,10 @@ pub async fn apply(app: &AppHandle, account: &Account, usage: &mut Usage) {
     let split = app.state.config.lock().unwrap().settings.split_claude_logins;
     let only = only.filter(|_| split);
     let acc = account.clone();
+    let logs = weeks.logs.lock().unwrap().entry(account.id.clone()).or_default().clone();
     let Some(counts) = tokio::task::spawn_blocking(move || {
-        tokens::for_account(&acc, &sinces, &|ts| only.as_ref().is_none_or(|(l, e)| tokens::made_by(l, e, ts)))
+        let keep = |ts| only.as_ref().is_none_or(|(l, e)| tokens::made_by(l, e, ts));
+        tokens::for_account(&acc, &mut logs.lock().unwrap(), &sinces, &keep)
     })
     .await
     .ok()

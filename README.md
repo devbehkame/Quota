@@ -100,7 +100,7 @@ codex() (
 
 ## Automatic updates
 
-Every push to the default branch builds a new version (`0.1.<build number>`), signs it and publishes it as a GitHub Release. The app checks every 5 minutes and updates itself silently: there's no prompt or installer window. If you're using the Quota window at that moment, it waits (up to an hour) until you're done, then installs and restarts. If it was in the tray, it restarts in the tray. Updates are always on; Settings → Updates shows the status and has a **Check now** button. An update is only installed if its signature matches the public key built into the app.
+Every push to the default branch builds a new version (`0.1.<build number>`), signs it and publishes it as a GitHub Release. The app checks every hour and updates itself silently: there's no prompt or installer window. If you're using the Quota window at that moment, it waits (up to an hour) until you're done, then installs and restarts. If it was in the tray, it restarts in the tray. Updates are always on; Settings → Updates shows the status and has a **Check now** button. An update is only installed if its signature matches the public key built into the app.
 
 Quota used to be called UsageCheck. Updating from UsageCheck installs Quota and then silently removes the old UsageCheck copy; your accounts, keys, settings and "start with Windows" choice carry over.
 
@@ -173,6 +173,7 @@ crates/release/      What CI runs to version, sign and publish a build
 app/src/             The app: commands, Credential Manager, tray, updates, config
 app/src/ui/          The interface, with GPUI: main window, dialogs, taskbar widget
 packaging/           Installers
+vendor/              GPUI's Windows part, changed so an idle window costs nothing (see its QUOTA.md)
 ```
 
 Adding a provider means one file in `crates/usage-core/src/providers/`, one enum variant, one entry in `app/src/ui/providers.rs` and its logo in `app/src/ui/assets.rs`.

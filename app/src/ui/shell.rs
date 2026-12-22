@@ -119,6 +119,8 @@ impl Shell {
     }
 
     fn closed(&mut self, cx: &mut App) {
+        #[cfg(windows)]
+        crate::widget::win::windows_changed();
         if let Some(window) = self.window.take() {
             self.bounds = window.update(cx, |_, window, _| window.window_bounds()).ok().or(self.bounds);
         }
@@ -175,6 +177,8 @@ impl Shell {
             Err(e) => return eprintln!("could not open the window: {e}"),
         };
         self.window = Some(window);
+        #[cfg(windows)]
+        crate::widget::win::windows_changed();
         self.app.main_open.store(true, Ordering::Relaxed);
         let app = self.app.clone();
         let watching = window.update(cx, |main, window, cx| {

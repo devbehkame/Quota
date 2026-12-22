@@ -1,4 +1,4 @@
-//! Self-updating: every 5 minutes, check the latest GitHub release and, when a
+//! Self-updating: every hour, check the latest GitHub release and, when a
 //! newer signed version exists, download and install it silently (no installer
 //! window), then restart. Updates are verified against the public key built
 //! into the app, so only builds signed with the project's private key (kept in
@@ -29,7 +29,9 @@ const PUBLIC_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6ID
 const MANUAL_UPDATES: bool = cfg!(target_os = "linux");
 const MANUAL_MESSAGE: &str = "On Linux, install new versions from the Releases page (the .deb file).";
 
-const EVERY: Duration = Duration::from_secs(5 * 60);
+const EVERY: Duration = Duration::from_secs(60 * 60);
+/// Sooner when a check failed, or an update waits for the window to be done with.
+const RETRY: Duration = Duration::from_secs(5 * 60);
 const FIRST_CHECK_AFTER: Duration = Duration::from_secs(20);
 /// How long an automatic install may wait for the user to stop using the window.
 const MAX_DEFER: Duration = Duration::from_secs(60 * 60);
@@ -102,8 +104,8 @@ pub fn spawn(app: AppHandle) {
     app.clone().spawn(async move {
         tokio::time::sleep(FIRST_CHECK_AFTER).await;
         loop {
-            check(&app, true).await;
-            tokio::time::sleep(EVERY).await;
+            let done = check(&app, true).await.stage == Stage::UpToDate;
+            tokio::time::sleep(if done { EVERY } else { RETRY }).await;
         }
     });
 }

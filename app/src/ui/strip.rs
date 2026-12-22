@@ -798,7 +798,7 @@ impl Widget {
 #[cfg(windows)]
 async fn keep(app: AppHandle, hwnd: isize, cx: &mut gpui::AsyncApp) {
     use widget::win;
-    let mut last_bar = None;
+    let mut pacer = widget::ScanPacer::default();
     let mut light = win::light_taskbar();
     let mut hidden = false;
     let mut tick = 0u32;
@@ -823,15 +823,16 @@ async fn keep(app: AppHandle, hwnd: isize, cx: &mut gpui::AsyncApp) {
         }
         win::raise(hwnd as _);
         // Re-dock when the taskbar moves or resizes, the tray grows, or apps open
-        // and close (the buttons are read on a worker thread, every few seconds).
+        // and close (the buttons are read on a worker thread). Dragged elsewhere,
+        // the widget has no need to know; what changed is looked at once it's back.
         let bar = win::taskbar().map(|t| t.tray.unwrap_or(t.bar));
-        if bar != last_bar || tick.is_multiple_of(2) {
-            last_bar = bar;
+        if widget::docked(&app) && pacer.due(bar, win::take_windows_changed()) {
             let scan = app.clone();
             let scanned = app.spawn(async move {
                 tokio::task::spawn_blocking(move || widget::rescan_layout(&scan)).await.unwrap_or(false)
             });
-            if scanned.await.unwrap_or(false) && widget::saved_position(&app).is_none() {
+            if scanned.await.unwrap_or(false) && widget::docked(&app) {
+                pacer.moved();
                 cx.update(|cx| Shell::now(cx, |shell, cx| shell.widget.place(cx)));
             }
         }

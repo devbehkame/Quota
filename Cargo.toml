@@ -2,11 +2,16 @@
 resolver = "2"
 members = ["crates/usage-core", "crates/release", "app"]
 default-members = ["app"]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+
+# Lets the interface sleep while nothing changes; see QUOTA.md in there.
+[patch.crates-io]
+gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
 
 [profile.release]
 codegen-units = 1

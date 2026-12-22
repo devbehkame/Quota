@@ -18,6 +18,8 @@ pub struct AppState {
     pub snapshots: Mutex<HashMap<String, Snapshot>>,
     pub locks: refresh::AccountLocks,
     pub pace: refresh::Pacing,
+    /// Held while the active profile changes, here and in VS Code, so two changes can't mix.
+    pub profile: tokio::sync::Mutex<()>,
 }
 
 impl AppState {
@@ -189,9 +191,22 @@ pub fn add_account(app: AppHandle, input: AccountInput) -> Result<AccountView, S
     Ok(view(account))
 }
 
+/// Points the CLI, and VS Code if it's linked, at a profile's folder.
+fn activate(cli: &profiles::Cli, dir: &Path, sync_vscode: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    if sync_vscode {
+        let change = crate::vscode::Change::apply(Some(dir))?;
+        return cli.activate(dir).map_err(|error| change.rollback(error));
+    }
+    #[cfg(not(windows))]
+    let _ = sync_vscode;
+    cli.activate(dir)
+}
+
 pub async fn switch_profile(app: AppHandle, id: String) -> Result<Vec<AccountView>, String> {
     let state = &app.state;
-    let accounts = {
+    let _changing = state.profile.lock().await;
+    let (accounts, cli, dir, sync_vscode) = {
         let mut cfg = state.config.lock().unwrap();
         let mut next = cfg.clone();
         let idx = next.accounts.iter().position(|a| a.id == id).ok_or("That account no longer exists.")?;
@@ -208,19 +223,14 @@ pub async fn switch_profile(app: AppHandle, id: String) -> Result<Vec<AccountVie
             state.persist(&next)?;
             *cfg = next;
         }
-        #[cfg(windows)]
-        let change = (kind == ProviderKind::ClaudePlan && cfg.settings.sync_claude_vscode)
-            .then(|| crate::vscode::Change::apply(Some(&dir)))
-            .transpose()?;
-        #[cfg(windows)]
-        cli.activate(&dir).map_err(|error| match change {
-            Some(change) => change.rollback(error),
-            None => error,
-        })?;
-        #[cfg(not(windows))]
-        cli.activate(&dir)?;
-        cfg.accounts.clone()
+        let sync_vscode = cfg!(windows) && kind == ProviderKind::ClaudePlan && cfg.settings.sync_claude_vscode;
+        (cfg.accounts.clone(), cli, dir, sync_vscode)
     };
+    // Without the config lock: this tells every open window, Quota's own too, and
+    // waits for the slow ones. The interface needs the lock to answer.
+    tokio::task::spawn_blocking(move || activate(&cli, &dir, sync_vscode))
+        .await
+        .unwrap_or_else(|_| Err("Something went wrong.".into()))?;
     app.emit(Event::HideCard);
     widget::notify(&app);
     Ok(accounts.into_iter().map(view).collect())
@@ -309,6 +319,7 @@ pub async fn remove_account(app: AppHandle, id: String) -> Result<(), String> {
         cfg.settings.clone()
     };
     state.snapshots.lock().unwrap().remove(&id);
+    app.weeks.forget_logs(&id);
     tray::update_tooltip(&app);
     app.emit(Event::Settings(settings));
     widget::sync(&app);
@@ -358,6 +369,7 @@ pub async fn test_account(
 pub async fn save_settings(app: AppHandle, settings: Settings) -> Result<Settings, String> {
     let state = &app.state;
     let settings = settings.sanitized();
+    let _changing = state.profile.lock().await;
     {
         let mut cfg = state.config.lock().unwrap();
         let known: Vec<String> = cfg.accounts.iter().map(|a| a.id.clone()).collect();

@@ -26,6 +26,49 @@ pub struct WidgetState {
     layout: Mutex<Option<TaskbarLayout>>,
 }
 
+/// Decides when to read the taskbar's buttons again. That takes Explorer some
+/// 25 ms of work each time, so it's done when an app's window came or went, or
+/// the taskbar itself changed, and only now and then otherwise.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Default)]
+pub struct ScanPacer {
+    bar: Option<Rect>,
+    /// Checks since the last scan.
+    since: u32,
+    /// Scans still to do for the last change: a button can appear after its window.
+    left: u32,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl ScanPacer {
+    /// Checks between scans while windows keep coming and going (3 seconds).
+    const BUSY: u32 = 2;
+    /// Checks between scans otherwise (30 seconds), for what no event tells of,
+    /// such as an app being pinned.
+    const IDLE: u32 = 20;
+
+    /// Called every 1.5 seconds with where the taskbar (or its tray) is, and
+    /// whether windows changed since the last call.
+    pub fn due(&mut self, bar: Option<Rect>, windows_changed: bool) -> bool {
+        self.since += 1;
+        let moved = std::mem::replace(&mut self.bar, bar) != bar;
+        if windows_changed || moved {
+            self.left = 2;
+        }
+        let due = moved || self.since >= if self.left > 0 { Self::BUSY } else { Self::IDLE };
+        if due {
+            self.since = 0;
+            self.left = self.left.saturating_sub(1);
+        }
+        due
+    }
+
+    /// The last scan found the buttons moved: they may still be moving.
+    pub fn moved(&mut self) {
+        self.left = self.left.max(1);
+    }
+}
+
 /// Opens or closes the widget to match Settings, and tells it to redraw.
 pub fn sync(app: &AppHandle) {
     app.emit(Event::WidgetSync);
@@ -98,6 +141,8 @@ pub async fn widget_state(app: AppHandle) -> WidgetView {
 /// Forgets a dragged position and docks the widget next to the clock again.
 pub fn reset_position(app: &AppHandle) -> Result<(), String> {
     save_position(app, None)?;
+    #[cfg(windows)]
+    win::windows_changed();
     app.emit(Event::WidgetDock);
     Ok(())
 }
@@ -111,6 +156,12 @@ pub fn save_position(app: &AppHandle, pos: Option<(i32, i32)>) -> Result<(), Str
 
 pub fn saved_position(app: &AppHandle) -> Option<(i32, i32)> {
     app.state.config.lock().unwrap().widget_position
+}
+
+/// Whether the widget sits on the taskbar, and not where the user dragged it.
+#[cfg(windows)]
+pub fn docked(app: &AppHandle) -> bool {
+    !saved_position(app).is_some_and(|(x, y)| win::on_screen(x, y))
 }
 
 /// Where a widget of `size` belongs: where the user left it, or beside the clock.
@@ -221,6 +272,7 @@ pub mod win {
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
     use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
@@ -236,10 +288,12 @@ pub mod win {
         QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindow,
+        DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GetAncestor, GetClassNameW, GetCursorPos,
+        GetDesktopWindow, GetForegroundWindow, GetWindow,
         GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, MsgWaitForMultipleObjects, PeekMessageW,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW,
-        EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HWND_TOPMOST, MA_NOACTIVATE, MSG, PM_REMOVE,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_HIDE,
+        EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, GA_ROOT,
+        GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, GW_OWNER, HWND_TOPMOST, MA_NOACTIVATE, MSG, PM_REMOVE,
         QS_ALLINPUT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
         SWP_SHOWWINDOW, SW_HIDE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
         WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_RBUTTONUP,
@@ -568,6 +622,9 @@ pub mod win {
         }
     }
 
+    /// How often the stacking order is checked without being told of a change, in ms.
+    const GUARD_EVERY: u32 = 500;
+
     /// Whether the taskbar is currently stacked above `own` (Windows 11 lifts it
     /// to the front when you hover or click it).
     fn taskbar_above(own: HWND) -> bool {
@@ -598,16 +655,77 @@ pub mod win {
         }
     }
 
+    /// An app's window came or went, so the taskbar's buttons may have moved.
+    static WINDOWS_CHANGED: AtomicBool = AtomicBool::new(true);
+
+    /// For Quota's own windows, which the hooks below leave out.
+    pub fn windows_changed() {
+        WINDOWS_CHANGED.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether any did since the last call.
+    pub fn take_windows_changed() -> bool {
+        WINDOWS_CHANGED.swap(false, Ordering::Relaxed)
+    }
+
+    thread_local! {
+        /// The windows with a taskbar button. By the time the hook hears that one
+        /// closed, it's too late to ask Windows what kind it was.
+        static ON_TASKBAR: std::cell::RefCell<std::collections::HashSet<isize>> = Default::default();
+    }
+
+    /// The taskbar's own rule: visible, top-level, and neither owned nor a tool
+    /// window, unless it asks for a button.
+    fn has_button(h: HWND) -> bool {
+        // SAFETY: plain queries; a stale handle answers "no".
+        unsafe {
+            if IsWindowVisible(h) == 0 || GetAncestor(h, GA_ROOT) != h {
+                return false;
+            }
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+            ex & WS_EX_APPWINDOW != 0
+                || (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) == 0 && GetWindow(h, GW_OWNER).is_null())
+        }
+    }
+
+    unsafe extern "system" fn note_window(h: HWND, _: LPARAM) -> i32 {
+        if has_button(h) {
+            ON_TASKBAR.with(|w| w.borrow_mut().insert(h as isize));
+        }
+        1
+    }
+
+    fn track_window(event: u32, h: HWND) {
+        let changed = match event {
+            EVENT_OBJECT_SHOW => has_button(h) && ON_TASKBAR.with(|w| w.borrow_mut().insert(h as isize)),
+            EVENT_OBJECT_HIDE => ON_TASKBAR.with(|w| w.borrow_mut().remove(&(h as isize))),
+            // Store apps closing, or another virtual desktop: the window stays "visible".
+            EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED => has_button(h),
+            _ => false,
+        };
+        if changed {
+            windows_changed();
+        }
+    }
+
     unsafe extern "system" fn on_shell_event(
         _hook: HWINEVENTHOOK,
-        _event: u32,
-        _hwnd: HWND,
+        event: u32,
+        hwnd: HWND,
         id_object: i32,
         _id_child: i32,
         _thread: u32,
         _time: u32,
     ) {
-        if id_object == 0 {
+        // A change of stacking order is reported for the desktop, whatever the object.
+        if event == EVENT_OBJECT_REORDER {
+            if hwnd != GetDesktopWindow() {
+                return;
+            }
+        } else if id_object == 0 {
+            track_window(event, hwnd);
+        }
+        if id_object == 0 || event == EVENT_OBJECT_REORDER {
             let h = GUARDED.with(|g| g.get()) as HWND;
             if !h.is_null() {
                 restore_if_covered(h);
@@ -617,9 +735,10 @@ pub mod win {
 
     /// Keeps the widget in front of the taskbar, which Windows 11 lifts to the
     /// front when you hover or click it (or open the tray overflow). It reacts
-    /// the moment another window becomes active, shows or hides, so the widget
-    /// doesn't blink, and also checks every 50 ms for anything those events miss.
-    /// It only re-raises when the taskbar is actually above the widget.
+    /// the moment another window becomes active, shows, hides or is restacked, so
+    /// the widget doesn't blink, and also checks now and then for anything those
+    /// events miss. It only re-raises when the taskbar is actually above the widget.
+    /// The same events tell when the taskbar's buttons need another look.
     pub fn spawn_zorder_guard(own: HWND) {
         let own = own as isize;
         std::thread::spawn(move || {
@@ -628,6 +747,7 @@ pub mod win {
             // SAFETY: out-of-context WinEvent hooks call back on this thread while it
             // pumps messages below; they're removed before the thread ends.
             unsafe {
+                EnumWindows(Some(note_window), 0);
                 let hooks = [
                     SetWinEventHook(
                         EVENT_SYSTEM_FOREGROUND,
@@ -640,7 +760,16 @@ pub mod win {
                     ),
                     SetWinEventHook(
                         EVENT_OBJECT_SHOW,
-                        EVENT_OBJECT_HIDE,
+                        EVENT_OBJECT_REORDER,
+                        null_mut(),
+                        Some(on_shell_event),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                    ),
+                    SetWinEventHook(
+                        EVENT_OBJECT_CLOAKED,
+                        EVENT_OBJECT_UNCLOAKED,
                         null_mut(),
                         Some(on_shell_event),
                         0,
@@ -650,7 +779,7 @@ pub mod win {
                 ];
                 let mut msg: MSG = zeroed();
                 while IsWindow(h) != 0 {
-                    MsgWaitForMultipleObjects(0, null(), 0, 50, QS_ALLINPUT);
+                    MsgWaitForMultipleObjects(0, null(), 0, GUARD_EVERY, QS_ALLINPUT);
                     while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
                         TranslateMessage(&msg);
                         DispatchMessageW(&msg);
@@ -736,7 +865,7 @@ pub mod win {
 
 #[cfg(test)]
 mod tests {
-    use super::{card_position, dock_layout, widget_items, AccountView, TaskbarLayout, WidgetSlot};
+    use super::{card_position, dock_layout, widget_items, AccountView, ScanPacer, TaskbarLayout, WidgetSlot};
     use usage_core::{Account, ProviderKind};
 
     fn profile(id: &str, kind: ProviderKind, active: bool) -> AccountView {
@@ -787,6 +916,27 @@ mod tests {
 
     fn layout(occupied: Vec<(i32, i32)>) -> TaskbarLayout {
         TaskbarLayout { bar: (0, 1032, 1920, 1080), tray: Some((1700, 1032, 1920, 1080)), occupied, at_top: false }
+    }
+
+    #[test]
+    fn taskbar_is_scanned_when_something_changed() {
+        let bar = Some((0, 1032, 1920, 1080));
+        let scans = |pacer: &mut ScanPacer, checks: usize, changed: bool| {
+            (0..checks).filter(|_| pacer.due(bar, changed)).count()
+        };
+        let mut pacer = ScanPacer::default();
+        assert!(pacer.due(bar, true)); // at once at first, and again once it has settled
+        assert_eq!(scans(&mut pacer, 4, false), 1);
+        // Nothing happens for five minutes: every 30 seconds.
+        assert_eq!(scans(&mut pacer, 200, false), 10);
+        // A window opens: soon, and once more in case its button came later.
+        assert!(pacer.due(bar, true));
+        assert_eq!(scans(&mut pacer, 4, false), 1);
+        // Windows opening all the time: never more often than every 3 seconds.
+        assert_eq!(scans(&mut pacer, 40, true), 20);
+        // The taskbar moved: right away.
+        scans(&mut pacer, 4, false);
+        assert!(pacer.due(Some((0, 0, 1920, 48)), false));
     }
 
     #[test]
