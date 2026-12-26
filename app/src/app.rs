@@ -80,6 +80,11 @@ impl AppHandle {
         self.runtime.spawn(work)
     }
 
+    /// Keep synchronous disk, process and credential-store access off the two async workers.
+    pub fn spawn_blocking<T: Send + 'static>(&self, work: impl FnOnce() -> T + Send + 'static) -> tokio::task::JoinHandle<T> {
+        self.runtime.spawn_blocking(work)
+    }
+
     /// Like `spawn`, for a command that reports failure as a message.
     pub async fn call<T: Send + 'static>(
         &self,
@@ -130,6 +135,7 @@ pub fn run() {
             snapshots: Mutex::new(HashMap::new()),
             locks: Default::default(),
             pace: Default::default(),
+            schedule_changed: Default::default(),
             profile: Default::default(),
         },
         updater: UpdaterState::default(),

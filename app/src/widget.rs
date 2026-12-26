@@ -115,7 +115,7 @@ fn widget_items(accounts: &[usage_core::Account], slots: &[WidgetSlot], profiles
 }
 
 /// Resolve the active folders on startup and on each successful switch.
-pub async fn widget_state(app: AppHandle) -> WidgetView {
+pub fn widget_state(app: AppHandle) -> WidgetView {
     let state = &app.state;
     let (accounts, settings) = {
         let cfg = state.config.lock().unwrap();

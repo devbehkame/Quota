@@ -138,6 +138,7 @@ impl Shell {
         if std::mem::replace(&mut self.opening, true) {
             return;
         }
+        self.main.update(cx, |main, cx| main.load_if_needed(cx));
         let bounds = self.bounds.unwrap_or_else(|| {
             WindowBounds::Windowed(Bounds::<Pixels>::centered(None, size(px(1100.), px(720.)), cx))
         });

@@ -151,7 +151,8 @@ pub fn fill(app: &AppHandle) {
     drop(snapshots);
     fill_history(app);
     if let Ok(path) = std::env::var("QUOTA_DUMP") {
-        app.spawn(dump(app.clone(), path));
+        let handle = app.clone();
+        app.spawn_blocking(move || dump(handle, path));
     }
 }
 
@@ -187,8 +188,8 @@ pub fn projects(id: &str, days: u32) -> Option<Vec<ProjectUsage>> {
 }
 
 /// Saves what's shown as JSON, to compare with another version of the interface.
-async fn dump(app: AppHandle, path: String) {
-    let view = crate::commands::get_state(app.clone()).await;
+fn dump(app: AppHandle, path: String) {
+    let view = crate::commands::get_state(app.clone());
     let accounts: Vec<_> = (view.accounts.iter())
         .map(|a| {
             let mut json = serde_json::json!(a.account);
@@ -197,7 +198,7 @@ async fn dump(app: AppHandle, path: String) {
             json
         })
         .collect();
-    let items: Vec<_> = (crate::widget::widget_state(app).await.items.iter())
+    let items: Vec<_> = (crate::widget::widget_state(app).items.iter())
         .map(|i| serde_json::json!({ "accountId": i.account_id, "kind": i.kind, "label": i.label, "meter": i.meter }))
         .collect();
     let dump = serde_json::json!({

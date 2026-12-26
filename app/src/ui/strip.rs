@@ -130,6 +130,7 @@ pub struct StripView {
     app: AppHandle,
     view: Option<WidgetView>,
     snaps: HashMap<String, Snapshot>,
+    light: bool,
     /// The size of what's drawn, whatever the window's size.
     content: Spot,
     /// Where the pointer went down, until it's a drag or a click.
@@ -171,7 +172,7 @@ impl StripView {
         let p = provider(item.kind);
         div()
             .id(("slot", n))
-            .aria_label(SharedString::from(look.about.clone()))
+            .aria_label(SharedString::from(look.about))
             .relative()
             .flex()
             .flex_none()
@@ -240,12 +241,11 @@ impl StripView {
 
 impl Render for StripView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = Colors::pick(widget::light_taskbar());
+        let colors = Colors::pick(self.light);
         let font = ui_font(cx, 600.);
         let zero = gpui::TextRun { len: 1, font: font.clone(), color: colors.text, ..Default::default() };
         let zero = f32::from(window.text_system().shape_line("0".into(), px(13.5), &[zero], None).width);
-        let items = self.view.as_ref().map(|v| v.items.clone()).unwrap_or_default();
-        let slots: Vec<_> = items.iter().enumerate().map(|(n, item)| self.slot(n, item, &colors, zero, cx)).collect();
+        let items = self.view.as_ref().map(|v| v.items.as_slice()).unwrap_or_default();
         let strip = div()
             .id("strip")
             .size_full()
@@ -283,7 +283,7 @@ impl Render for StripView {
                 .gap(px(4.))
                 .p(px(2.))
                 .child(mark(&self.content))
-                .when(slots.is_empty(), |el| {
+                .when(items.is_empty(), |el| {
                     el.child(
                         div()
                             .flex()
@@ -299,7 +299,7 @@ impl Render for StripView {
                             .child(if self.view.is_some() { "Quota: pick accounts in Settings" } else { "…" }),
                     )
                 })
-                .children(slots),
+                .children(items.iter().enumerate().map(|(n, item)| self.slot(n, item, &colors, zero, cx))),
         )
     }
 }
@@ -417,6 +417,7 @@ pub struct Widget {
     opening: bool,
     /// Bumped by each reload, so only the newest one counts.
     reloads: usize,
+    reloading: bool,
     keeper: Option<Task<()>>,
     /// Hidden because a full-screen app is in front.
     #[cfg(windows)]
@@ -475,6 +476,7 @@ impl Widget {
             app: app.clone(),
             view: None,
             snaps: HashMap::new(),
+            light: false,
             content: Spot::default(),
             #[cfg(not(windows))]
             press: None,
@@ -494,6 +496,7 @@ impl Widget {
             card_pane: None,
             opening: false,
             reloads: 0,
+            reloading: false,
             keeper: None,
             #[cfg(windows)]
             fullscreen: false,
@@ -517,6 +520,11 @@ impl Widget {
 
     fn close(&mut self, cx: &mut App) {
         self.reloads += 1;
+        self.reloading = false;
+        self.strip.update(cx, |strip, _| {
+            strip.view = None;
+            strip.snaps.clear();
+        });
         self.keeper = None;
         self.hide_card(cx);
         if let Some(pane) = self.card_pane.take() {
@@ -529,19 +537,27 @@ impl Widget {
 
     /// Asks the backend what to show (it looks up the active profiles), then shows it.
     pub fn reload(&mut self, cx: &mut App) {
+        if !self.enabled() {
+            return;
+        }
         self.reloads += 1;
+        self.reloading = true;
         let reload = self.reloads;
-        let load = self.app.spawn(widget::widget_state(self.app.clone()));
+        let app = self.app.clone();
+        let load = self.app.spawn_blocking(move || (widget::widget_state(app), widget::light_taskbar()));
         cx.spawn(async move |cx| {
-            let Ok(view) = load.await else { return };
+            let loaded = load.await;
             cx.update(|cx| {
                 Shell::now(cx, |shell, cx| {
                     let this = &mut shell.widget;
                     if this.reloads != reload {
                         return;
                     }
+                    this.reloading = false;
+                    let Ok((mut view, light)) = loaded else { return };
                     this.strip.update(cx, |strip, cx| {
-                        let mut view = view;
+                        strip.light = light;
+                        strip.snaps.retain(|id, _| view.items.iter().any(|item| item.account_id == *id));
                         for snapshot in std::mem::take(&mut view.snapshots) {
                             strip.merge(snapshot);
                         }
@@ -562,15 +578,15 @@ impl Widget {
     }
 
     pub fn on_snapshot(&mut self, s: &Snapshot, cx: &mut App) {
-        if self.strip_pane.is_some() {
-            let shown = self.strip.update(cx, |strip, cx| {
-                strip.merge(s.clone());
-                cx.notify();
-                strip.view.as_ref().is_some_and(|v| v.items.iter().any(|i| i.account_id == s.account_id))
-            });
-            if shown {
-                self.place(cx);
-            }
+        let shown = self.strip.read(cx).view.as_ref().is_some_and(|v| v.items.iter().any(|i| i.account_id == s.account_id));
+        // During reload the next slots are unknown. Keep incoming snapshots
+        // until the load finishes so its older results cannot replace them.
+        if shown || self.reloading {
+            self.strip.update(cx, |strip, _| strip.merge(s.clone()));
+        }
+        if shown && self.strip_pane.is_some() {
+            // place() invalidates and draws the strip to measure its contents.
+            self.place(cx);
         }
         if self.target.as_ref().is_some_and(|(id, _)| *id == s.account_id) {
             self.show_card(cx);
@@ -799,7 +815,6 @@ impl Widget {
 async fn keep(app: AppHandle, hwnd: isize, cx: &mut gpui::AsyncApp) {
     use widget::win;
     let mut pacer = widget::ScanPacer::default();
-    let mut light = win::light_taskbar();
     let mut hidden = false;
     let mut tick = 0u32;
     loop {
@@ -828,17 +843,22 @@ async fn keep(app: AppHandle, hwnd: isize, cx: &mut gpui::AsyncApp) {
         let bar = win::taskbar().map(|t| t.tray.unwrap_or(t.bar));
         if widget::docked(&app) && pacer.due(bar, win::take_windows_changed()) {
             let scan = app.clone();
-            let scanned = app.spawn(async move {
-                tokio::task::spawn_blocking(move || widget::rescan_layout(&scan)).await.unwrap_or(false)
-            });
+            let scanned = app.spawn_blocking(move || widget::rescan_layout(&scan));
             if scanned.await.unwrap_or(false) && widget::docked(&app) {
                 pacer.moved();
                 cx.update(|cx| Shell::now(cx, |shell, cx| shell.widget.place(cx)));
             }
         }
-        if tick.is_multiple_of(10) && win::light_taskbar() != light {
-            light = !light;
-            cx.update(|cx| Shell::now(cx, |shell, cx| shell.widget.strip.update(cx, |_, cx| cx.notify())));
+        if tick.is_multiple_of(10) {
+            let light = win::light_taskbar();
+            cx.update(|cx| Shell::now(cx, |shell, cx| {
+                if shell.widget.strip.read(cx).light != light {
+                    shell.widget.strip.update(cx, |strip, cx| {
+                        strip.light = light;
+                        cx.notify();
+                    });
+                }
+            }));
         }
     }
 }

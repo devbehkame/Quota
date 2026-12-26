@@ -60,7 +60,8 @@ pub fn meter(n: usize, m: &Meter, t: &'static Theme) -> Stateful<Div> {
                 text(12., format!("Resets {}", until(at)))
                     .id("reset")
                     .text_color(t.muted)
-                    .tooltip(tip(format!("Resets {}", reset_label(at)), t)),
+                    // Local date/time formatting can call the OS. Only do it on hover.
+                    .tooltip(move |window, cx| tip(format!("Resets {}", reset_label(at)), t)(window, cx)),
             )
         }))
         .child(
@@ -253,7 +254,7 @@ fn legends(entries: impl IntoIterator<Item = Stateful<Div>>) -> Div {
 /// Tokens used in a limit window (from the local logs): the total, a bar split
 /// into input / output / cache, each part's share of the whole, and this PC's
 /// share of the limit.
-pub fn tokens_view(u: &TokenUsage, source: &str, t: &'static Theme) -> Stateful<Div> {
+pub fn tokens_view(u: &TokenUsage, source: &'static str, t: &'static Theme) -> Stateful<Div> {
     let (name, limit) = if u.period == Period::Session { ("session", "5-hour session") } else { ("week", "weekly") };
     let cache = u.cache_read + u.cache_write;
     let all = u.total();
@@ -274,16 +275,19 @@ pub fn tokens_view(u: &TokenUsage, source: &str, t: &'static Theme) -> Stateful<
         (Paint::Solid(t.good), "Output", u.output, exactly("Output", u.output)),
         (Paint::Solid(t.muted), "Cache", cache, format!("Cache: {}{cache_tip}", tokens(cache))),
     ];
-    let since = format!(
-        "Since {}, when this {limit} limit started (or was last reset). Counted from {source} on this PC.",
-        date_label(u.since)
-    );
+    let since = u.since;
     div()
         .id("tokens")
         .flex()
         .flex_col()
         .gap(px(7.))
-        .tooltip(tip(since, t))
+        .tooltip(move |window, cx| {
+            let text = format!(
+                "Since {}, when this {limit} limit started (or was last reset). Counted from {source} on this PC.",
+                date_label(since)
+            );
+            tip(text, t)(window, cx)
+        })
         .child(
             heading(format!("Tokens this {name}"), t)
                 .child(text(12., format!("{} total", tokens(all))).text_color(t.muted).font_features(tabular())),
@@ -296,36 +300,41 @@ pub fn tokens_view(u: &TokenUsage, source: &str, t: &'static Theme) -> Stateful<
 }
 
 /// This PC's estimated share of a limit (session or week), next to other devices.
-fn share_view(s: &WeeklyShare, name: &str, t: &'static Theme) -> Stateful<Div> {
+fn share_view(s: &WeeklyShare, name: &'static str, t: &'static Theme) -> Stateful<Div> {
     let p = |v: f64| if v > 0. && v < 1. { "<1%".into() } else { pct(v) };
     let mut parts =
         vec![(Paint::Solid(t.primary), "This PC", s.this_pc), (Paint::Solid(t.muted), "Other devices", s.other)];
     if s.unsplit > 0. {
         parts.push((Paint::Striped(t.muted), "Not split yet", s.unsplit));
     }
-    let since = date_label(s.tracked_since);
-    let mut about = vec![format!(
-        "Estimated. Your {name}'s usage that went up while this PC was in use (within half an hour) counts as this PC; \
-         what went up while it was idle was another device, the website or the phone app."
-    )];
-    if s.estimated {
-        about.push(format!(
-            "Usage from before Quota started watching ({since}) is split by the tokens this PC logged then, at the rate seen since."
-        ));
-    }
-    if s.unsplit > 0. {
-        about.push(format!(
-            "\"Not split yet\" is usage from before Quota started watching ({since}) or from a long gap between checks. \
-             It gets split once Quota has seen this PC at work."
-        ));
-    }
+    let (tracked_since, estimated, unsplit) = (s.tracked_since, s.estimated, s.unsplit > 0.);
     div()
         .id("share")
         .flex()
         .flex_col()
         .gap(px(7.))
         .mt(px(4.))
-        .tooltip(tip(about.join("\n\n"), t))
+        .tooltip(move |window, cx| {
+            let mut about = format!(
+                "Estimated. Your {name}'s usage that went up while this PC was in use (within half an hour) counts as this PC; \
+                 what went up while it was idle was another device, the website or the phone app."
+            );
+            if estimated || unsplit {
+                let since = date_label(tracked_since);
+                if estimated {
+                    about += &format!(
+                        "\n\nUsage from before Quota started watching ({since}) is split by the tokens this PC logged then, at the rate seen since."
+                    );
+                }
+                if unsplit {
+                    about += &format!(
+                        "\n\n\"Not split yet\" is usage from before Quota started watching ({since}) or from a long gap between checks. \
+                         It gets split once Quota has seen this PC at work."
+                    );
+                }
+            }
+            tip(about, t)(window, cx)
+        })
         .child(
             heading(format!("This PC's share of the {name}"), t).child(
                 text(12., format!("≈ {} of {} used", p(s.this_pc), p(s.used)))

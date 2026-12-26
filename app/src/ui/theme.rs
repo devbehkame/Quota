@@ -163,7 +163,8 @@ fn pick_font(cx: &App, wanted: &[&'static str]) -> SharedString {
 
 /// Digits that all have the same width.
 pub fn tabular() -> FontFeatures {
-    FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
+    static TABULAR: LazyLock<FontFeatures> = LazyLock::new(|| FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)])));
+    TABULAR.clone()
 }
 
 pub fn ui_font(cx: &App, weight: f32) -> Font {

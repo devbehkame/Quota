@@ -12,7 +12,7 @@
 //! `agy -p /usage --output-format json`, as the signed-in user.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -59,17 +59,21 @@ fn installed() -> bool {
 }
 
 pub async fn fetch() -> Result<Usage, UsageError> {
-    let client = local_client();
     let cached = LAST.lock().unwrap().clone();
     if let Some(s) = cached {
-        if let Some(u) = ask(&client, &s).await.and_then(|v| parse_any(&v)) {
+        if let Some(Answer::Usage(u)) = ask(&s).await {
             return Ok(u);
         }
         *LAST.lock().unwrap() = None;
     }
 
-    let (candidates, related, running_agy) = scan_all();
-    let agy = running_agy.into_iter().next().or_else(agy_on_path);
+    // Process enumeration and PATH lookups can block other account refreshes.
+    let (candidates, related, agy) = tokio::task::spawn_blocking(|| {
+        let (candidates, related, running_agy) = scan_all();
+        (candidates, related, running_agy.into_iter().next().or_else(agy_on_path))
+    })
+    .await
+    .map_err(|_| UsageError::Offline("Could not check whether Antigravity is running.".into()))?;
     if candidates.is_empty() {
         if let Some(agy) = &agy {
             return from_cli(agy).await;
@@ -104,12 +108,13 @@ pub async fn fetch() -> Result<Usage, UsageError> {
             }
         }
         for s in tries {
-            if let Some(v) = ask(&client, &s).await {
-                answered = true;
-                if let Some(u) = parse_any(&v) {
+            match ask(&s).await {
+                Some(Answer::Usage(u)) => {
                     *LAST.lock().unwrap() = Some(s);
                     return Ok(u);
                 }
+                Some(Answer::NoQuotas) => answered = true,
+                None => {}
             }
         }
     }
@@ -142,13 +147,20 @@ fn local_client() -> reqwest::Client {
         .expect("TLS backend available")
 }
 
-/// Tries each method on one server; returns the first JSON reply.
-async fn ask(client: &reqwest::Client, s: &Server) -> Option<Value> {
+enum Answer {
+    Usage(Usage),
+    NoQuotas,
+}
+
+/// Tries each method on one server; returns the first usable reply.
+async fn ask(s: &Server) -> Option<Answer> {
+    // CLI-only installations never need to initialize a TLS client.
+    static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(local_client);
     let scheme = if s.tls { "https" } else { "http" };
     let body = json!({ "metadata": { "ideName": "antigravity", "extensionName": "antigravity", "locale": "en" } });
     for method in METHODS {
         let url = format!("{scheme}://127.0.0.1:{}{SERVICE}{method}", s.port);
-        let resp = client
+        let resp = CLIENT
             .post(url)
             .header("content-type", "application/json")
             .header("connect-protocol-version", "1")
@@ -159,12 +171,12 @@ async fn ask(client: &reqwest::Client, s: &Server) -> Option<Value> {
         let Ok(resp) = resp else { return None }; // nothing listening: skip other methods
         if resp.status().is_success() {
             if let Ok(v) = resp.json::<Value>().await {
-                if parse_any(&v).is_some() {
-                    return Some(v);
+                if let Some(usage) = parse_any(&v) {
+                    return Some(Answer::Usage(usage));
                 }
                 // Answered without quotas; let the caller know it is the right server.
                 if method == METHODS[METHODS.len() - 1] {
-                    return Some(v);
+                    return Some(Answer::NoQuotas);
                 }
             }
         }

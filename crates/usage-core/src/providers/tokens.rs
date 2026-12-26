@@ -132,6 +132,10 @@ fn logs_since(dir: &Path, since: DateTime<Utc>) -> Vec<PathBuf> {
 /// that grew from one that was rewritten.
 const SEEN_TAIL: usize = 256;
 
+trait Timed {
+    fn timestamp(&self) -> Option<DateTime<Utc>>;
+}
+
 /// The entries of one log file, and how far it has been read.
 struct Log<T> {
     /// The folder the tool was in when the log began.
@@ -142,17 +146,19 @@ struct Log<T> {
     offset: u64,
     tail: Vec<u8>,
     entries: Vec<T>,
+    /// Only complete lines with known, nondecreasing timestamps can be searched.
+    ordered: bool,
     /// From a last line with no line break yet; it's read again next time.
     unfinished: Option<T>,
 }
 
 impl<T> Default for Log<T> {
     fn default() -> Self {
-        Log { folder: None, stamp: None, offset: 0, tail: Vec::new(), entries: Vec::new(), unfinished: None }
+        Log { folder: None, stamp: None, offset: 0, tail: Vec::new(), entries: Vec::new(), ordered: true, unfinished: None }
     }
 }
 
-impl<T> Log<T> {
+impl<T: Timed> Log<T> {
     /// Reads what was added since the last time. Only lines containing `needle` are parsed.
     fn update(&mut self, path: &Path, needle: &memmem::Finder, parse: fn(&[u8]) -> Option<T>) -> std::io::Result<()> {
         let mut file = File::open(path)?;
@@ -179,7 +185,12 @@ impl<T> Log<T> {
                 self.unfinished = entry;
                 break;
             }
-            self.entries.extend(entry);
+            if let Some(entry) = entry {
+                self.ordered &= entry.timestamp().is_some_and(|at| {
+                    self.entries.last().and_then(Timed::timestamp).is_none_or(|previous| previous <= at)
+                });
+                self.entries.push(entry);
+            }
             self.offset += line.len() as u64;
             self.tail.extend_from_slice(&line[line.len().saturating_sub(SEEN_TAIL)..]);
             self.tail.drain(..self.tail.len().saturating_sub(SEEN_TAIL));
@@ -200,14 +211,14 @@ impl<T> Log<T> {
         Ok(now == self.tail)
     }
 
-    fn all(&self) -> impl Iterator<Item = &T> {
-        self.entries.iter().chain(&self.unfinished)
+    fn split_at_time(&self, since: DateTime<Utc>) -> Option<usize> {
+        self.ordered.then(|| self.entries.partition_point(|e| e.timestamp().is_some_and(|at| at < since)))
     }
 }
 
 /// Brings `logs` up to date with the files changed since `since`, and returns
 /// what they hold, file by file.
-fn read_logs<'a, T>(
+fn read_logs<'a, T: Timed>(
     logs: &'a mut HashMap<PathBuf, Log<T>>,
     dir: &Path,
     since: DateTime<Utc>,
@@ -220,7 +231,11 @@ fn read_logs<'a, T>(
     let needle = memmem::Finder::new(needle);
     for path in &paths {
         // One that can't be read now (gone, or locked) is tried again next time.
-        let _ = logs.entry(path.clone()).or_default().update(path, &needle, parse);
+        let log = match logs.get_mut(path) {
+            Some(log) => log,
+            None => logs.entry(path.clone()).or_default(),
+        };
+        let _ = log.update(path, &needle, parse);
     }
     let logs = &*logs;
     paths.into_iter().filter_map(|path| logs.get(&path).map(|log| (path, log))).collect()
@@ -255,6 +270,12 @@ struct Reply {
     output: u64,
     cache_write: u64,
     cache_read: u64,
+}
+
+impl Timed for Reply {
+    fn timestamp(&self) -> Option<DateTime<Utc>> {
+        Some(self.at)
+    }
 }
 
 fn parse_reply(line: &[u8]) -> Option<Reply> {
@@ -309,21 +330,16 @@ fn parse_reply(line: &[u8]) -> Option<Reply> {
 /// Claude Code: `projects/**/<session>.jsonl`, one line per reply with its
 /// `message.usage`. A reply can be written more than once (streaming, resumed
 /// sessions), so each message/request pair is counted once.
-fn each_reply(
-    cache: &mut LogCache,
-    projects_dir: &Path,
+fn unique_replies<'a>(
+    log: &'a Log<Reply>,
     since: DateTime<Utc>,
-    keep: &dyn Fn(DateTime<Utc>) -> bool,
-    mut count: impl FnMut(&Path, &Log<Reply>, &Reply),
-) {
-    let mut seen = HashSet::new();
-    for (path, log) in read_logs(&mut cache.claude, projects_dir, since, "\"usage\"", parse_reply) {
-        for reply in log.all() {
-            if reply.at >= since && keep(reply.at) && reply.key.is_none_or(|key| seen.insert(key)) {
-                count(&path, log, reply);
-            }
-        }
-    }
+    keep: &'a dyn Fn(DateTime<Utc>) -> bool,
+    seen: &'a mut HashSet<u64>,
+) -> impl Iterator<Item = &'a Reply> {
+    let first = log.split_at_time(since).unwrap_or(0);
+    log.entries[first..].iter().chain(&log.unfinished).filter(move |reply| {
+        reply.at >= since && keep(reply.at) && reply.key.is_none_or(|key| seen.insert(key))
+    })
 }
 
 fn add_reply(t: &mut TokenUsage, reply: &Reply) {
@@ -340,9 +356,13 @@ fn claude(
     keep: &dyn Fn(DateTime<Utc>) -> bool,
 ) -> Vec<TokenUsage> {
     let mut out = empty(sinces);
-    each_reply(cache, &config_dir.join("projects"), earliest(sinces), keep, |_, _, reply| {
-        out.iter_mut().filter(|t| reply.at >= t.since).for_each(|t| add_reply(t, reply));
-    });
+    let mut seen = HashSet::new();
+    let since = earliest(sinces);
+    for (_, log) in read_logs(&mut cache.claude, &config_dir.join("projects"), since, "\"usage\"", parse_reply) {
+        for reply in unique_replies(log, since, keep, &mut seen) {
+            out.iter_mut().filter(|t| reply.at >= t.since).for_each(|t| add_reply(t, reply));
+        }
+    }
     out
 }
 
@@ -357,20 +377,25 @@ fn claude_projects(
 ) -> Vec<ProjectUsage> {
     let dir = config_dir.join("projects");
     let mut projects: HashMap<String, ProjectUsage> = HashMap::new();
-    each_reply(cache, &dir, since, keep, |path, log, reply| {
-        let within = path.strip_prefix(&dir).unwrap_or(path);
-        let name = within.iter().next().unwrap_or_default().to_string_lossy();
-        if !projects.contains_key(&*name) {
-            projects.insert(name.to_string(), no_usage(String::new(), since));
+    let mut seen = HashSet::new();
+    for (path, log) in read_logs(&mut cache.claude, &dir, since, "\"usage\"", parse_reply) {
+        let mut replies = unique_replies(log, since, keep, &mut seen).peekable();
+        // Only sessions with matching replies should influence the folder name.
+        if replies.peek().is_none() {
+            continue;
         }
-        let Some(project) = projects.get_mut(&*name) else { return };
+        let within = path.strip_prefix(&dir).unwrap_or(&path);
+        let name = within.iter().next().unwrap_or_default().to_string_lossy();
+        let project = projects.entry(name.to_string()).or_insert_with(|| no_usage(String::new(), since));
         if let Some(folder) = log.folder.as_ref().filter(|folder| **folder != project.folder) {
             if project.folder.is_empty() || named_after(&name, folder) {
                 project.folder.clone_from(folder);
             }
         }
-        add_reply(&mut project.tokens, reply);
-    });
+        for reply in replies {
+            add_reply(&mut project.tokens, reply);
+        }
+    }
     ranked(projects.into_values())
 }
 
@@ -405,6 +430,12 @@ fn ranked(parts: impl Iterator<Item = ProjectUsage>) -> Vec<ProjectUsage> {
 struct Total {
     at: Option<DateTime<Utc>>,
     tokens: (u64, u64, u64),
+}
+
+impl Timed for Total {
+    fn timestamp(&self) -> Option<DateTime<Utc>> {
+        self.at
+    }
 }
 
 fn parse_total(line: &[u8]) -> Option<Total> {
@@ -447,7 +478,19 @@ fn parse_total(line: &[u8]) -> Option<Total> {
 fn add_growth(t: &mut TokenUsage, session: &Log<Total>) {
     // The running total just before the window began, and the last one inside it.
     let (mut before, mut last) = ((0, 0, 0), None);
-    for total in session.all() {
+    // On an ordered log, only the entries on either side of the boundary
+    // matter. An unterminated last line is always considered separately.
+    let scan = if let Some(split) = session.split_at_time(t.since) {
+        let (earlier, current) = session.entries.split_at(split);
+        if let Some(total) = earlier.last() {
+            before = total.tokens;
+        }
+        last = current.last().map(|total| total.tokens);
+        &[][..]
+    } else {
+        &session.entries[..]
+    };
+    for total in scan.iter().chain(&session.unfinished) {
         match total.at {
             Some(at) if at < t.since => before = total.tokens,
             _ => last = Some(total.tokens),
@@ -638,6 +681,30 @@ mod tests {
         assert_eq!(input(), 50);
         std::fs::remove_file(logs.0.join("projects/a/s.jsonl")).unwrap();
         assert_eq!(input(), 0);
+    }
+
+    #[test]
+    fn codex_keeps_file_order_with_unfinished_missing_or_out_of_order_times() {
+        let logs = Folder::new("codex-order");
+        let since = [at("2026-10-12T01:00:00Z")];
+        let mut cache = LogCache::default();
+        let mut input = || codex(&mut cache, &logs.0, &since)[0].input;
+        let before = "2026-10-12T00:00:00Z";
+        let inside = "2026-10-12T01:00:00Z";
+        logs.write("s.jsonl", &total(before, 10, 0, 0));
+        logs.append("s.jsonl", total(inside, 50, 0, 0).trim_end());
+        assert_eq!(input(), 40);
+        logs.append("s.jsonl", "\n");
+        logs.append("s.jsonl", &total(inside, 60, 0, 0));
+        assert_eq!(input(), 50);
+        // A late write updates the baseline, even without a final newline.
+        logs.append("s.jsonl", total(before, 30, 0, 0).trim_end());
+        assert_eq!(input(), 30);
+        logs.append("s.jsonl", "\n");
+        assert_eq!(input(), 30);
+        // A missing timestamp counts as inside the window.
+        logs.write("s.jsonl", &[total(before, 20, 0, 0), total("", 70, 0, 0), total(before, 40, 0, 0)].concat());
+        assert_eq!(input(), 30);
     }
 
     #[test]

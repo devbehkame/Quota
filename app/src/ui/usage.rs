@@ -38,14 +38,59 @@ pub struct UsagePage {
     hover: Option<usize>,
     show_all: bool,
     levels: Levels,
-    /// `None` until counted; `Some(None)` for accounts without logs on this PC.
-    projects: Option<Option<Vec<ProjectUsage>>>,
+    labels: Vec<DayLabel>,
+    /// `None` until counted.
+    projects: Option<ProjectList>,
     loading: bool,
     /// Tells the answer that's still wanted from older ones.
     request: usize,
     /// What the logs held, so another look only reads what's new. Goes with the page.
     cache: Arc<Mutex<LogCache>>,
     pub(super) scroll: ScrollHandle,
+}
+
+struct DayLabel {
+    day: NaiveDate,
+    name: String,
+    axis: Option<SharedString>,
+}
+
+/// Date formatting can call the OS. Keep labels through hover and scroll frames,
+/// replacing them on a range change or at local midnight.
+fn update_labels(labels: &mut Vec<DayLabel>, days: u32, today: NaiveDate) {
+    if labels.len() == days as usize && labels.last().is_some_and(|label| label.day == today) {
+        return;
+    }
+    let start = today - Days::new(u64::from(days) - 1);
+    let every = if days > 10 { 7 } else { 1 };
+    *labels = start.iter_days().take(days as usize).enumerate().map(|(n, day)| {
+        let left = days as usize - 1 - n;
+        let axis = left.is_multiple_of(every).then(|| if left == 0 { "Today".into() } else { short_day(day).into() });
+        DayLabel { day, name: day_name(day), axis }
+    }).collect();
+}
+
+#[derive(Default)]
+struct ProjectList {
+    all: u64,
+    rows: Vec<(ProjectUsage, SharedString)>,
+}
+
+impl ProjectList {
+    /// Compute totals and disambiguate names once, including projects hidden
+    /// behind "Show more".
+    fn new(projects: Vec<ProjectUsage>) -> Self {
+        let all = projects.iter().map(|p| p.tokens.total()).sum();
+        let names = project_names(&projects);
+        let rows = projects.into_iter().zip(names.into_iter().map(SharedString::from)).collect();
+        Self { all, rows }
+    }
+}
+
+impl UsagePage {
+    pub(super) fn prepare(&mut self) {
+        update_labels(&mut self.labels, self.days, Local::now().date_naive());
+    }
 }
 
 fn keeps_logs(kind: ProviderKind) -> bool {
@@ -135,6 +180,7 @@ impl MainView {
             hover: None,
             show_all: false,
             levels: Levels::new(),
+            labels: Vec::new(),
             projects: None,
             loading: false,
             request: 0,
@@ -160,19 +206,28 @@ impl MainView {
     }
 
     fn load_usage(&mut self, cx: &mut Context<Self>) {
-        let app = self.app.clone();
         let Some(page) = &mut self.usage else { return };
-        page.levels = app.history.of(&page.account);
-        page.loading = true;
+        page.levels = self.app.history.of(&page.account);
         page.request += 1;
+        let account = self.state.as_ref().and_then(|s| s.accounts.iter().find(|a| a.account.id == page.account));
+        page.loading = account.is_some_and(|a| keeps_logs(a.account.kind));
+        cx.notify();
+        if !page.loading {
+            return;
+        }
         let request = page.request;
-        let work = commands::project_tokens(app, page.account.clone(), page.days, page.cache.clone());
+        // A newly opened page can reuse the request number, but has its own cache.
+        let cache = Arc::downgrade(&page.cache);
+        let work = commands::project_tokens(self.app.clone(), page.account.clone(), page.days, page.cache.clone());
+        let work = async move { work.await.map(|projects| ProjectList::new(projects.unwrap_or_default())) };
         self.run(work, cx, move |this, result, _| {
-            let Some(page) = this.usage.as_mut().filter(|page| page.request == request) else { return };
+            let Some(page) = this.usage.as_mut() else { return };
+            if page.request != request || !cache.ptr_eq(&Arc::downgrade(&page.cache)) {
+                return;
+            }
             page.loading = false;
             page.projects = Some(result.unwrap_or_default());
         });
-        cx.notify();
     }
 
     fn change_usage(&mut self, change: impl FnOnce(&mut UsagePage), cx: &mut Context<Self>) {
@@ -334,16 +389,14 @@ impl MainView {
             return card(t).child(header(title, why, None, t));
         };
 
-        let today = Local::now().date_naive();
-        let start = today - Days::new(u64::from(page.days) - 1);
-        let days: Vec<NaiveDate> = start.iter_days().take(page.days as usize).collect();
-        let shown: Vec<Option<f64>> = days.iter().map(|day| page.levels.get(day)?.get(gauge).copied()).collect();
+        let days = &page.labels;
+        let shown: Vec<Option<f64>> = days.iter().map(|label| page.levels.get(&label.day)?.get(gauge).copied()).collect();
         // Said only while the record is shorter than the range.
         let first = page.levels.iter().find(|(_, gauges)| gauges.contains_key(gauge)).map(|(day, _)| *day);
         let line = match page.hover.and_then(|n| days.get(n).zip(shown.get(n))) {
-            Some((day, Some(used))) => format!("{}: up to {} used", day_name(*day), pct(*used)),
-            Some((day, None)) => format!("{}: no reading", day_name(*day)),
-            None => summary(&shown, first.filter(|day| *day > start)),
+            Some((day, Some(used))) => format!("{}: up to {} used", day.name, pct(*used)),
+            Some((day, None)) => format!("{}: no reading", day.name),
+            None => summary(&shown, first.filter(|day| days.first().is_some_and(|label| *day > label.day))),
         };
         let picker = (gauges.len() > 1).then(|| {
             let choices = gauges
@@ -360,7 +413,7 @@ impl MainView {
         let full = shown.iter().flatten().any(|used| *used >= FULL);
         card(t)
             .child(header(title, line, picker, t))
-            .child(self.chart(&days, &shown, page.hover, t, cx).mt(px(18.)))
+            .child(self.chart(days, &shown, page.hover, t, cx).mt(px(18.)))
             .when(full, |el| {
                 el.child(
                     div()
@@ -376,7 +429,7 @@ impl MainView {
     }
 
     /// A column a day, from 0 to 100%.
-    fn chart(&self, days: &[NaiveDate], shown: &[Option<f64>], hover: Option<usize>, t: &'static Theme, cx: &mut Context<Self>) -> Div {
+    fn chart(&self, days: &[DayLabel], shown: &[Option<f64>], hover: Option<usize>, t: &'static Theme, cx: &mut Context<Self>) -> Div {
         let count = days.len();
         let grid = [100, 50, 0].map(|level| {
             let y = PLOT * (1. - level as f32 / 100.);
@@ -397,10 +450,10 @@ impl MainView {
                 )
         });
         let columns = days.iter().zip(shown).enumerate().map(|(n, (day, used))| {
-            let said = used.map_or("no reading".into(), |used| format!("up to {} used", pct(used)));
+            let said = used.map_or_else(|| "no reading".into(), |used| format!("up to {} used", pct(used)));
             div()
                 .id(("day", n))
-                .aria_label(SharedString::from(format!("{}: {said}", day_name(*day))))
+                .aria_label(SharedString::from(format!("{}: {said}", day.name)))
                 .flex_1()
                 .min_w_0()
                 .h_full()
@@ -428,18 +481,15 @@ impl MainView {
                         .bg(if used >= FULL { t.danger } else { t.primary })
                 }))
         });
-        // Every day of a week, or one day a week, back from today.
-        let every = if count > 10 { 7 } else { 1 };
-        let labels = days.iter().enumerate().filter(|(n, _)| (count - 1 - n).is_multiple_of(every)).map(|(n, day)| {
-            let label = |label: String| text(11., label).text_color(t.muted);
-            let last = n + 1 == count;
-            let slot = div().absolute().top_0().flex().child(label(if last { "Today".into() } else { short_day(*day) }));
+        let labels = days.iter().enumerate().filter_map(|(n, day)| {
+            let label = text(11., day.axis.clone()?).text_color(t.muted);
+            let slot = div().absolute().top_0().flex().child(label);
             // Under its column. A narrow last one would stick out of the chart.
-            if last && every > 1 {
+            Some(if n + 1 == count && count > 10 {
                 slot.right_0()
             } else {
                 slot.left(relative(n as f32 / count as f32)).w(relative(1. / count as f32)).justify_center()
-            }
+            })
         });
         div()
             .child(
@@ -462,15 +512,15 @@ impl MainView {
                 .child(header(title, format!("Reading {tool}'s logs…"), None, t))
                 .child(div().mt(px(16.)).child(skeleton(0, t)));
         };
-        let projects = projects.as_deref().unwrap_or_default();
+        let all = projects.all;
+        let projects = &projects.rows;
         if projects.is_empty() {
             return card(t).child(header(title, format!("{tool} wasn't used on this PC in the last {} days.", page.days), None, t));
         }
-        let all: u64 = projects.iter().map(|p| p.tokens.total()).sum();
         // One more fits where the link would go.
         let many = projects.len() > LISTED + 1;
         let listed = if many && !page.show_all { LISTED } else { projects.len() };
-        let rows = projects.iter().zip(project_names(projects)).take(listed).enumerate().map(|(n, (p, name))| project_row(n, p, name, all, t));
+        let rows = projects.iter().take(listed).enumerate().map(|(n, (p, name))| project_row(n, p, name.clone(), all, t));
         let sum = text(14., format!("{} tokens", tokens(all))).font_weight(weight(620.)).into_any_element();
         card(t)
             .child(header(title, format!("From {tool}'s logs on this PC, cached input included."), Some(sum), t))
@@ -493,7 +543,7 @@ impl MainView {
     }
 }
 
-fn project_row(n: usize, p: &ProjectUsage, name: String, all: u64, t: &'static Theme) -> Stateful<Div> {
+fn project_row(n: usize, p: &ProjectUsage, name: SharedString, all: u64, t: &'static Theme) -> Stateful<Div> {
     let u = &p.tokens;
     let share = u.total() as f64 / all.max(1) as f64 * 100.;
     let share_text = if share < 1. { "<1%".to_string() } else { pct(share) };
@@ -531,6 +581,82 @@ mod tests {
         let project = |folder: &str| ProjectUsage { folder: folder.into(), tokens: Default::default() };
         let folders = [r"d:\code\quota", r"d:\work\shop\api", "/home/me/weather/API", "", r"d:\"].map(project);
         assert_eq!(project_names(&folders), ["quota", "shop/api", "weather/API", "Unknown folder", "d:"]);
+    }
+
+    #[test]
+    fn hidden_projects_count_for_totals_and_duplicate_names() {
+        let mut projects = Vec::new();
+        for n in 0..LISTED + 2 {
+            let folder = format!("root/{n}/{}", if n == 0 || n > LISTED { "api" } else { "other" });
+            projects.push(ProjectUsage { folder, tokens: usage_core::TokenUsage { input: 2, ..Default::default() } });
+        }
+        let list = ProjectList::new(projects);
+        assert_eq!(list.all, 2 * (LISTED as u64 + 2));
+        assert_eq!(list.rows[0].1.as_ref(), "0/api");
+    }
+
+    #[test]
+    fn labels_are_reused_until_the_day_or_range_changes() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        let mut labels = Vec::new();
+        update_labels(&mut labels, 30, today);
+        let indices: Vec<_> = labels.iter().enumerate().filter_map(|(n, l)| l.axis.as_ref().map(|_| n)).collect();
+        assert_eq!(indices, [1, 8, 15, 22, 29]);
+        labels[0].name = "cached".into();
+        update_labels(&mut labels, 30, today);
+        assert_eq!(labels[0].name, "cached");
+        update_labels(&mut labels, 7, today);
+        assert_eq!(labels.len(), 7);
+        assert!(labels.iter().all(|l| l.axis.is_some()));
+        update_labels(&mut labels, 7, today + Days::new(1));
+        assert_eq!(labels[6].day, today + Days::new(1));
+        assert_eq!(labels[6].axis.as_deref(), Some("Today"));
+    }
+
+    /// Isolates the work around the GPUI elements, including the first cache fill.
+    /// Run with `cargo test usage_redraw_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "local performance measurement"]
+    fn usage_redraw_cost() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const FRAMES: usize = 100;
+        let today = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        let projects: Vec<_> = (0..200).map(|n| ProjectUsage {
+            folder: format!("root/team{}/repo{}", n / 25, n % 25),
+            tokens: usage_core::TokenUsage { input: n + 1, ..Default::default() },
+        }).collect();
+
+        let start = Instant::now();
+        for _ in 0..FRAMES {
+            // Previously formatted the dates of every column and axis label.
+            for (n, day) in (today - Days::new(29)).iter_days().take(30).enumerate() {
+                black_box(day_name(day));
+                if n != 29 && (29 - n).is_multiple_of(7) {
+                    black_box(short_day(day));
+                }
+            }
+            black_box(black_box(&projects).iter().map(|p| p.tokens.total()).sum::<u64>());
+            for name in project_names(&projects).into_iter().take(LISTED) {
+                black_box(SharedString::from(name));
+            }
+        }
+        let before = start.elapsed();
+
+        let start = Instant::now();
+        let mut labels = Vec::new();
+        let list = ProjectList::new(projects);
+        for _ in 0..FRAMES {
+            update_labels(&mut labels, 30, black_box(today));
+            black_box(&labels);
+            black_box(list.all);
+            for (_, name) in list.rows.iter().take(LISTED) {
+                black_box(name.clone());
+            }
+        }
+        let after = start.elapsed();
+        eprintln!("{FRAMES} redraws (date labels and project names/totals only), uncached {before:?}, cached {after:?}");
     }
 
     #[test]

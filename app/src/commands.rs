@@ -20,6 +20,7 @@ pub struct AppState {
     pub snapshots: Mutex<HashMap<String, Snapshot>>,
     pub locks: refresh::AccountLocks,
     pub pace: refresh::Pacing,
+    pub schedule_changed: tokio::sync::Notify,
     /// Held while the active profile changes, here and in VS Code, so two changes can't mix.
     pub profile: tokio::sync::Mutex<()>,
 }
@@ -143,8 +144,8 @@ fn clean(input: AccountInput) -> Result<CleanInput, String> {
     Ok(CleanInput { kind: input.kind, label, monthly_budget, data_path, secret })
 }
 
-/// Async so it runs off the main thread: detecting installed tools scans processes.
-pub async fn get_state(app: AppHandle) -> AppView {
+/// Run on a blocking worker: detecting installed tools scans processes.
+pub fn get_state(app: AppHandle) -> AppView {
     let state = &app.state;
     let (accounts, settings) = {
         let cfg = state.config.lock().unwrap();
@@ -189,6 +190,7 @@ pub fn add_account(app: AppHandle, input: AccountInput) -> Result<AccountView, S
         return Err(e);
     }
     drop(cfg);
+    state.schedule_changed.notify_one();
     widget::notify(&app);
     Ok(view(account))
 }
@@ -348,9 +350,8 @@ pub async fn remove_account(app: AppHandle, id: String) -> Result<(), String> {
         state.persist(&cfg)?;
         cfg.settings.clone()
     };
-    state.snapshots.lock().unwrap().remove(&id);
-    app.weeks.forget_logs(&id);
-    app.history.forget(&id);
+    state.schedule_changed.notify_one();
+    refresh::forget(&app, &id);
     tray::update_tooltip(&app);
     app.emit(Event::Settings(settings));
     widget::sync(&app);
@@ -366,7 +367,9 @@ pub fn reorder_accounts(app: AppHandle, ids: Vec<String>) -> Result<(), String> 
 }
 
 pub async fn refresh_account(app: AppHandle, id: String) -> Result<Snapshot, String> {
-    refresh::refresh(&app, &id, refresh::Trigger::Manual).await
+    refresh::refresh(&app, &id, refresh::Trigger::Manual).await?;
+    let snapshots = app.state.snapshots.lock().unwrap();
+    snapshots.get(&id).cloned().ok_or_else(|| "That account no longer exists.".into())
 }
 
 /// An account's tokens on this PC by project, over the last `days` days (today
@@ -449,6 +452,9 @@ pub async fn save_settings(app: AppHandle, settings: Settings) -> Result<Setting
                 return Err(change.rollback(e));
             }
             return Err(e);
+        }
+        if before.refresh_minutes != cfg.settings.refresh_minutes {
+            state.schedule_changed.notify_one();
         }
     }
     let saved = state.config.lock().unwrap().settings.clone();

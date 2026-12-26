@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use usage_core::{Snapshot, UsageError};
+use futures::StreamExt;
+use usage_core::{ProviderKind, Snapshot, UsageError};
 
 use crate::app::{AppHandle, Event};
 use crate::{secrets, tray};
@@ -18,6 +19,8 @@ const MIN_MANUAL_GAP: Duration = Duration::from_secs(20);
 /// After "too many requests", wait this long (doubling up to the max) before asking again.
 const BACKOFF_START: Duration = Duration::from_secs(5 * 60);
 const BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
+/// Allow all providers to progress together, but bound keyring and disk work for large profile lists.
+const MAX_CONCURRENT: usize = 16;
 
 /// Who asked for a refresh: the schedule, or a person clicking Refresh.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,45 +38,69 @@ pub struct Pace {
 
 pub type Pacing = Mutex<Pace>;
 
+impl Pace {
+    fn should_wait(&self, id: &str, trigger: Trigger, now: Instant) -> bool {
+        let gap = if trigger == Trigger::Manual { MIN_MANUAL_GAP } else { MIN_AUTO_GAP };
+        self.last_fetch.get(id).is_some_and(|t| now.duration_since(*t) < gap)
+            || self.cooldown.get(id).is_some_and(|(until, _)| *until > now)
+    }
+}
+
+/// A fetch can be in flight when its account is removed. Also called on
+/// completion in that case, to discard anything it added after removal.
+pub fn forget(app: &AppHandle, id: &str) {
+    app.state.locks.lock().unwrap().remove(id);
+    {
+        let mut pace = app.state.pace.lock().unwrap();
+        pace.last_fetch.remove(id);
+        pace.cooldown.remove(id);
+    }
+    app.state.snapshots.lock().unwrap().remove(id);
+    app.weeks.forget_logs(id);
+    app.history.forget(id);
+}
+
 /// Refreshes one account. Concurrent calls for the same account wait for the one
 /// in flight and reuse its result instead of hitting the provider twice, and
 /// providers are never asked more often than the pacing rules above allow.
-pub async fn refresh(app: &AppHandle, id: &str, trigger: Trigger) -> Result<Snapshot, String> {
+pub async fn refresh(app: &AppHandle, id: &str, trigger: Trigger) -> Result<(), String> {
     let state = &app.state;
     let lock = state.locks.lock().unwrap().entry(id.to_string()).or_default().clone();
     let _guard = lock.lock().await;
 
-    let previous = state.snapshots.lock().unwrap().get(id).cloned();
     let now = Instant::now();
-    let (recent, cooling) = {
-        let pace = state.pace.lock().unwrap();
-        let gap = if trigger == Trigger::Manual { MIN_MANUAL_GAP } else { MIN_AUTO_GAP };
-        let recent = pace.last_fetch.get(id).is_some_and(|t| now.duration_since(*t) < gap);
-        let cooling = pace.cooldown.get(id).filter(|(until, _)| *until > now).map(|(until, _)| *until);
-        (recent, cooling)
-    };
-    if let Some(prev) = previous.as_ref() {
-        if recent || cooling.is_some() {
-            return Ok(prev.clone());
-        }
+    let wait = state.pace.lock().unwrap().should_wait(id, trigger, now);
+    if wait && state.snapshots.lock().unwrap().contains_key(id) {
+        return Ok(());
     }
 
     let account = state.account(id)?;
-    let secret = secrets::get(id)?;
+    // These two providers only use their local sign-in, never a saved key.
+    let secret = match account.kind {
+        ProviderKind::CodexPlan | ProviderKind::Antigravity => None,
+        _ => {
+            let key = id.to_owned();
+            app.spawn_blocking(move || secrets::get(&key)).await.map_err(|_| "Could not read the saved key.")??
+        }
+    };
     state.pace.lock().unwrap().last_fetch.insert(id.to_string(), now);
     app.emit(Event::Busy(id.to_string(), true));
     let result = match usage_core::fetch(&state.client, &account, secret.as_deref().map(|s| s.as_str())).await {
-        Ok(mut usage) => {
-            crate::weekly::apply(app, &account, &mut usage).await;
-            app.history.record(id, &usage.meters, chrono::Local::now().date_naive());
-            Ok(usage)
+        Ok(mut usage) if usage.meters.iter().any(|m| m.percent_used.is_some())
+            || matches!(account.kind, ProviderKind::ClaudePlan | ProviderKind::CodexPlan) => {
+            let handle = app.clone();
+            app.spawn_blocking(move || {
+                crate::weekly::apply(&handle, &account, &mut usage);
+                handle.history.record(&account.id, &usage.meters, chrono::Local::now().date_naive());
+                usage
+            }).await.map_err(|_| UsageError::Offline("Could not process local usage history.".into()))
         }
-        err => err,
+        other => other,
     };
     app.emit(Event::Busy(id.to_string(), false));
 
     let keep_previous = |msg: String| -> Snapshot {
-        match previous.clone() {
+        match state.snapshots.lock().unwrap().get(id).cloned() {
             Some(mut prev) if prev.usage.is_some() => {
                 if let Some(u) = prev.usage.as_mut() {
                     u.notes.retain(|n| !n.starts_with(STALE_PREFIX));
@@ -110,17 +137,31 @@ pub async fn refresh(app: &AppHandle, id: &str, trigger: Trigger) -> Result<Snap
     };
 
     // Ignore results for accounts deleted while the request was in flight.
-    if state.account(id).is_ok() {
+    {
+        let cfg = state.config.lock().unwrap();
+        if !cfg.accounts.iter().any(|account| account.id == id) {
+            drop(cfg);
+            forget(app, id);
+            return Ok(());
+        }
         state.snapshots.lock().unwrap().insert(id.to_string(), snap.clone());
-        app.emit(Event::Snapshot(snap.clone()));
-        tray::update_tooltip(app);
+        app.emit(Event::Snapshot(snap));
     }
-    Ok(snap)
+    tray::update_tooltip(app);
+    Ok(())
 }
 
 pub async fn refresh_all(app: &AppHandle, trigger: Trigger) {
     let ids: Vec<String> = app.state.config.lock().unwrap().accounts.iter().map(|a| a.id.clone()).collect();
-    futures::future::join_all(ids.iter().map(|id| refresh(app, id, trigger))).await;
+    futures::stream::iter(ids)
+        .for_each_concurrent(MAX_CONCURRENT, |id| async move {
+            let _ = refresh(app, &id, trigger).await;
+        })
+        .await;
+}
+
+fn next_refresh(minutes: u32, elapsed: Duration) -> Option<Duration> {
+    (minutes > 0).then(|| Duration::from_secs(u64::from(minutes) * 60).saturating_sub(elapsed))
 }
 
 /// Refreshes everything at startup, then on the interval chosen in Settings.
@@ -129,14 +170,55 @@ pub fn spawn_scheduler(app: AppHandle) {
         refresh_all(&app, Trigger::Auto).await;
         let mut last = Instant::now();
         loop {
-            tokio::time::sleep(Duration::from_secs(15)).await;
-            let mins = app.state.config.lock().unwrap().settings.refresh_minutes;
-            if mins > 0 && last.elapsed() >= Duration::from_secs(u64::from(mins) * 60) {
-                last = Instant::now();
-                refresh_all(&app, Trigger::Auto).await;
+            // notify_one retains a permit even if a change arrives while we refresh.
+            let changed = app.state.schedule_changed.notified();
+            let delay = {
+                let cfg = app.state.config.lock().unwrap();
+                if cfg.accounts.is_empty() { None } else { next_refresh(cfg.settings.refresh_minutes, last.elapsed()) }
+            };
+            match delay {
+                None => changed.await,
+                Some(wait) if !wait.is_zero() => {
+                    let _ = tokio::time::timeout(wait, changed).await;
+                }
+                Some(_) => {
+                    last = Instant::now();
+                    refresh_all(&app, Trigger::Auto).await;
+                }
             }
         }
     });
 }
 
 pub type AccountLocks = std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changing_the_interval_keeps_elapsed_time_and_off_has_no_timer() {
+        let elapsed = Duration::from_secs(90);
+        assert_eq!(next_refresh(0, elapsed), None);
+        assert_eq!(next_refresh(5, elapsed), Some(Duration::from_secs(210)));
+        assert_eq!(next_refresh(1, elapsed), Some(Duration::ZERO));
+        assert_eq!(next_refresh(1, MIN_AUTO_GAP), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn manual_and_automatic_requests_still_honor_pacing_and_backoff() {
+        let mut pace = Pace::default();
+        let now = Instant::now();
+        pace.last_fetch.insert("a".into(), now);
+        assert!(pace.should_wait("a", Trigger::Manual, now));
+        assert!(!pace.should_wait("a", Trigger::Manual, now + MIN_MANUAL_GAP));
+        assert!(pace.should_wait("a", Trigger::Auto, now + MIN_MANUAL_GAP));
+        assert!(!pace.should_wait("a", Trigger::Auto, now + MIN_AUTO_GAP));
+        pace.cooldown.insert("a".into(), (now + BACKOFF_START, BACKOFF_START));
+        for trigger in [Trigger::Manual, Trigger::Auto] {
+            assert!(pace.should_wait("a", trigger, now + MIN_AUTO_GAP));
+            assert!(!pace.should_wait("a", trigger, now + BACKOFF_START));
+            assert!(!pace.should_wait("other", trigger, now));
+        }
+    }
+}

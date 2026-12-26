@@ -186,10 +186,10 @@ mod linux {
 
 /// Shows the tightest limit of each account when hovering the tray icon.
 pub fn update_tooltip(app: &AppHandle) {
-    let lines: Vec<String> = {
+    let text = {
         let cfg = app.state.config.lock().unwrap();
         let snaps = app.state.snapshots.lock().unwrap();
-        cfg.accounts
+        let lines = cfg.accounts
             .iter()
             .filter_map(|a| {
                 let s = snaps.get(&a.id)?;
@@ -212,13 +212,41 @@ pub fn update_tooltip(app: &AppHandle) {
                         format!("{}: {sym}{v:.2} {}", a.label, if left { "left" } else { "spent" })
                     }
                 })
-            })
-            .collect()
+            });
+        tooltip(lines)
     };
-    let mut text = if lines.is_empty() { "Quota".to_string() } else { lines.join("\n") };
-    // Windows truncates tray tooltips at 127 characters.
-    if text.chars().count() > 120 {
-        text = text.chars().take(117).collect::<String>() + "…";
-    }
     app.emit(Event::Tooltip(text));
+}
+
+/// Stop formatting accounts once the tray's text limit is reached.
+fn tooltip(lines: impl Iterator<Item = String>) -> String {
+    let mut text = String::with_capacity(128);
+    for line in lines {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&line);
+        if text.len() > 120 && text.chars().count() > 120 {
+            text.truncate(text.char_indices().nth(117).unwrap().0);
+            text.push('…');
+            break;
+        }
+    }
+    if text.is_empty() { text.push_str("Quota"); }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tooltip_only_formats_visible_lines_and_respects_unicode() {
+        assert_eq!(tooltip(std::iter::empty()), "Quota");
+        assert_eq!(tooltip(["A".into(), "B".into()].into_iter()), "A\nB");
+        assert_eq!(tooltip(std::iter::once("é".repeat(120))), "é".repeat(120));
+        let mut lines = (0..100).map(|_| "é".repeat(60));
+        assert_eq!(tooltip(&mut lines), format!("{}\n{}…", "é".repeat(60), "é".repeat(56)));
+        assert_eq!(lines.len(), 98);
+    }
 }

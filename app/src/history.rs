@@ -4,12 +4,12 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use chrono::{Days, NaiveDate};
 use usage_core::Meter;
 
-use crate::weekly::{read_json, write_json};
+use crate::weekly::{read_json, write_encoded};
 
 /// Day -> gauge -> the highest percentage used seen that day.
 pub type Levels = BTreeMap<NaiveDate, BTreeMap<String, f64>>;
@@ -19,25 +19,40 @@ const KEEP: Days = Days::new(90);
 
 pub struct History {
     path: PathBuf,
-    accounts: Mutex<HashMap<String, Levels>>,
+    state: Mutex<State>,
+    writer: Mutex<()>,
+}
+
+struct State {
+    accounts: HashMap<String, Levels>,
+    dirty: bool,
 }
 
 impl History {
     pub fn load(path: PathBuf) -> Self {
-        History { accounts: Mutex::new(read_json(&path)), path }
+        let state = State { accounts: read_json(&path), dirty: false };
+        History { path, state: Mutex::new(state), writer: Mutex::new(()) }
     }
 
     pub fn of(&self, id: &str) -> Levels {
-        self.accounts.lock().unwrap().get(id).cloned().unwrap_or_default()
+        self.state.lock().unwrap().accounts.get(id).cloned().unwrap_or_default()
     }
 
     /// Notes what a refresh found. Most find nothing higher, and then nothing is written.
     pub fn record(&self, id: &str, meters: &[Meter], today: NaiveDate) {
-        let mut accounts = self.accounts.lock().unwrap();
+        let mut readings = meters.iter().filter_map(|m| Some((&m.label, m.percent_used?))).peekable();
+        if readings.peek().is_none() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        let levels = match state.accounts.get_mut(id) {
+            Some(levels) => levels,
+            None => state.accounts.entry(id.into()).or_default(),
+        };
+        let day = levels.entry(today).or_default();
         let mut changed = false;
-        for (gauge, used) in meters.iter().filter_map(|m| Some((&m.label, m.percent_used?))) {
+        for (gauge, used) in readings {
             let used = (used * 10.).round() / 10.;
-            let day = accounts.entry(id.into()).or_default().entry(today).or_default();
             if day.get(gauge).is_none_or(|highest| used > *highest) {
                 day.insert(gauge.clone(), used);
                 changed = true;
@@ -46,29 +61,91 @@ impl History {
         if !changed {
             return;
         }
-        if let Some(levels) = accounts.get_mut(id) {
-            levels.retain(|day, _| *day + KEEP > today);
+        if let Some(cutoff) = today.checked_sub_days(KEEP) {
+            while levels.first_key_value().is_some_and(|(date, _)| *date <= cutoff) {
+                levels.pop_first();
+            }
         }
-        write_json(&self.path, &*accounts);
+        self.save(state);
     }
 
     pub fn forget(&self, id: &str) {
-        let mut accounts = self.accounts.lock().unwrap();
-        if accounts.remove(id).is_some() {
-            write_json(&self.path, &*accounts);
+        let mut state = self.state.lock().unwrap();
+        if state.accounts.remove(id).is_some() {
+            self.save(state);
+        }
+    }
+
+    /// Keep the UI free to read during disk I/O. Refreshes queued behind the
+    /// same write share one save of the latest state, including any removals.
+    fn save(&self, mut state: MutexGuard<'_, State>) {
+        state.dirty = true;
+        drop(state);
+
+        let _writer = self.writer.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        if !state.dirty {
+            return;
+        }
+        let Ok(json) = serde_json::to_vec(&state.accounts) else { return };
+        state.dirty = false;
+        drop(state);
+        if write_encoded(&self.path, json).is_err() {
+            // Let a waiting writer retry if the file was temporarily locked.
+            self.state.lock().unwrap().dirty = true;
         }
     }
 
     /// Made-up levels, not saved.
     #[cfg(debug_assertions)]
     pub fn fill(&self, id: &str, levels: Levels) {
-        self.accounts.lock().unwrap().insert(id.into(), levels);
+        self.state.lock().unwrap().accounts.insert(id.into(), levels);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prunes_only_expired_days_and_tracks_all_gauges() {
+        let dir = std::env::temp_dir().join(format!("quota-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("history.json");
+        let history = History::load(path.clone());
+        let today = NaiveDate::from_ymd_opt(2026, 10, 14).unwrap();
+        history.record("a", &[Meter::balance("Credits", usage_core::Unit::Usd, 5.)], today);
+        assert!(!path.exists());
+        let meters = [Meter::percent("Weekly", 35., None), Meter::percent("Session", 60., None)];
+        for ago in [91, 90, 89, 0] {
+            history.record("a", &meters, today - Days::new(ago));
+        }
+        let levels = History::load(path).of("a");
+        assert_eq!(levels.keys().copied().collect::<Vec<_>>(), [today - Days::new(89), today]);
+        assert_eq!(levels[&today]["Weekly"], 35.);
+        assert_eq!(levels[&today]["Session"], 60.);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_changes_persist_the_latest_state() {
+        let dir = std::env::temp_dir().join(format!("quota-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("history.json");
+        let history = History::load(path.clone());
+        let today = NaiveDate::from_ymd_opt(2026, 10, 14).unwrap();
+        let record = |id, used| history.record(id, &[Meter::percent("Weekly", used, None)], today);
+        record("old", 25.);
+        std::thread::scope(|s| {
+            s.spawn(|| history.forget("old"));
+            s.spawn(|| record("one", 50.));
+            s.spawn(|| record("one", 75.));
+            s.spawn(|| record("two", 30.));
+        });
+        let saved = History::load(path);
+        assert!(saved.of("old").is_empty());
+        assert_eq!(saved.of("one")[&today]["Weekly"], 75.);
+        assert_eq!(saved.of("two")[&today]["Weekly"], 30.);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn keeps_the_highest_level_of_each_day() {

@@ -125,6 +125,8 @@ pub struct MainView {
     pub(super) app: AppHandle,
     pub(super) focus: FocusHandle,
     pub(super) state: Option<AppView>,
+    loading: bool,
+    pending_settings: Option<Settings>,
     pub(super) snaps: HashMap<String, Snapshot>,
     busy: HashSet<String>,
     switching: Option<String>,
@@ -150,7 +152,7 @@ pub struct MainView {
     pub(super) update: UpdateStatus,
     /// The switch flipped last, so only it slides.
     pub(super) flipped: Option<(SharedString, Instant)>,
-    _clock: Task<()>,
+    clock: Option<Task<()>>,
 }
 
 fn panels_path(app: &AppHandle) -> PathBuf {
@@ -159,31 +161,11 @@ fn panels_path(app: &AppHandle) -> PathBuf {
 
 impl MainView {
     pub fn new(app: AppHandle, cx: &mut Context<Self>) -> Self {
-        let load = app.spawn(commands::get_state(app.clone()));
-        cx.spawn(async move |this, cx| {
-            let Ok(mut state) = load.await else { return };
-            let _ = this.update(cx, |this, cx| {
-                for snapshot in std::mem::take(&mut state.snapshots) {
-                    this.merge(snapshot);
-                }
-                this.state = Some(state);
-                cx.notify();
-            });
-        })
-        .detach();
-        // Keeps "updated 3m ago" and the reset countdowns current.
-        let clock = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(30)).await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
-                    return;
-                }
-            }
-        });
-        let panels = std::fs::read_to_string(panels_path(&app)).ok();
         MainView {
             focus: cx.focus_handle(),
             state: None,
+            loading: false,
+            pending_settings: None,
             snaps: HashMap::new(),
             busy: HashSet::new(),
             switching: None,
@@ -197,7 +179,7 @@ impl MainView {
             dialog: None,
             drag: None,
             slides: Default::default(),
-            panels: panels.and_then(|p| serde_json::from_str(&p).ok()).unwrap_or_default(),
+            panels: Panels::default(),
             panel_moves: HashMap::new(),
             spots: Default::default(),
             usage: None,
@@ -206,12 +188,47 @@ impl MainView {
             scroll_drag: None,
             update: crate::updater::current(&app),
             flipped: None,
-            _clock: clock,
+            clock: None,
             app,
         }
     }
 
     // ------------------------------------------------------------ news from the backend
+
+    /// Start the first load alongside window creation. A tray-only launch never
+    /// needs the profile checks, tool detection or saved panel preferences.
+    pub fn load_if_needed(&mut self, cx: &mut Context<Self>) {
+        if self.state.is_some() || self.loading {
+            return;
+        }
+        self.loading = true;
+        let app = self.app.clone();
+        let load = self.app.spawn_blocking(move || {
+            let panels = std::fs::read(panels_path(&app)).ok().and_then(|p| serde_json::from_slice::<Panels>(&p).ok());
+            (commands::get_state(app), panels.unwrap_or_default())
+        });
+        cx.spawn(async move |this, cx| {
+            let loaded = load.await;
+            let _ = this.update(cx, |this, cx| {
+                this.loading = false;
+                let Ok((mut state, panels)) = loaded else {
+                    this.pending_settings = None;
+                    return;
+                };
+                for snapshot in std::mem::take(&mut state.snapshots) {
+                    this.merge(snapshot);
+                }
+                // The tray can change settings during detection.
+                if let Some(settings) = this.pending_settings.take() {
+                    state.settings = settings;
+                }
+                this.panels = panels;
+                this.state = Some(state);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 
     /// Keeps whichever snapshot is newer.
     fn merge(&mut self, s: Snapshot) {
@@ -228,12 +245,10 @@ impl MainView {
     }
 
     pub fn on_busy(&mut self, id: String, busy: bool, cx: &mut Context<Self>) {
-        if busy {
-            self.busy.insert(id);
-        } else {
-            self.busy.remove(&id);
+        let changed = if busy { self.busy.insert(id) } else { self.busy.remove(&id) };
+        if changed && self.usage.is_none() {
+            cx.notify();
         }
-        cx.notify();
     }
 
     pub fn on_update(&mut self, status: UpdateStatus, cx: &mut Context<Self>) {
@@ -245,11 +260,22 @@ impl MainView {
         if let Some(state) = &mut self.state {
             state.settings = settings;
             cx.notify();
+        } else if self.loading {
+            self.pending_settings = Some(settings);
         }
     }
 
     /// The window is open (again).
     pub fn on_opened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Update countdowns only while the window exists. The entity outlives it.
+        self.clock = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(30)).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }
+        }));
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -278,6 +304,7 @@ impl MainView {
 
     /// The window closed: anything that was open over the cards is gone with it.
     pub fn on_closed(&mut self) {
+        self.clock = None;
         self.popup = None;
         self.tip = None;
         self.dialog = None;
@@ -769,10 +796,10 @@ impl MainView {
                 }
             },
         };
-        let (id, size) = (drag.id.clone(), drag.size);
-        let account = self.state.as_ref()?.accounts.iter().find(|a| a.account.id == id)?.clone();
+        let size = drag.size;
+        let account = self.state.as_ref()?.accounts.iter().find(|a| a.account.id == drag.id)?;
         let place = Place { theme: t, behind: t.surface, active: false };
-        let card = self.card(&account, place, window, cx).h_full().shadow(t.shadow_lg()).border_color(t.primary);
+        let card = self.card(account, place, window, cx).h_full().shadow(t.shadow_lg()).border_color(t.primary);
         Some(div().absolute().left(at.x).top(at.y).w(size.width).h(size.height).child(div().id("ghost").size_full().child(card)))
     }
 
@@ -956,12 +983,12 @@ impl MainView {
     }
 
     fn grid(
-        &mut self,
+        &self,
         accounts: &[AccountView],
         width: f32,
         narrow: bool,
         at: Place,
-        window: &mut Window,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let inside = width.min(1360.) - 56.;
@@ -975,13 +1002,12 @@ impl MainView {
             .max_w(px(1360.))
             .mx_auto()
             .map(|g| if narrow { g.p(px(14.)) } else { g.px(px(28.)).pt(px(24.)).pb(px(40.)) });
-        let dragged = self.drag.as_ref().filter(|d| d.moving).map(|d| (d.id.clone(), d.size.height));
-        let mut cards = Vec::new();
-        for a in accounts {
+        let dragged = self.drag.as_ref().filter(|d| d.moving);
+        grid.children(accounts.iter().map(|a| {
             let id = &a.account.id;
-            let card = match &dragged {
-                Some((dragged, height)) if dragged == id => div()
-                    .h(*height)
+            let card = match dragged {
+                Some(drag) if drag.id == *id => div()
+                    .h(drag.size.height)
                     .rounded(px(RADIUS_LG))
                     .border(px(1.5))
                     .border_dashed()
@@ -989,42 +1015,40 @@ impl MainView {
                     .into_any_element(),
                 _ => self.card(a, at, window, cx).into_any_element(),
             };
-            cards.push(sliding(id, &self.slides, card));
-        }
-        grid.children(cards)
+            sliding(id, &self.slides, card)
+        }))
     }
 
-    /// How far into its first appearance a card is (1 = settled).
-    fn entrance(&mut self, id: &str, window: &Window) -> f32 {
-        if self.shown.insert(id.into()) {
-            self.entering.insert(id.into(), Instant::now());
+    /// Do the animation bookkeeping up front so cards can borrow accounts and snapshots.
+    fn prepare_cards(&mut self, window: &Window) {
+        let Some(state) = &self.state else { return };
+        self.entering.retain(|_, start| start.elapsed() < RISE);
+        self.panel_moves.retain(|_, (_, start)| start.elapsed() < PANEL);
+        for a in &state.accounts {
+            let id = &a.account.id;
+            if !self.shown.contains(id) {
+                self.shown.insert(id.clone());
+                self.entering.insert(id.clone(), Instant::now());
+            }
         }
-        let Some(start) = self.entering.get(id) else { return 1. };
-        match progress(*start, RISE) {
-            Some(p) => {
-                window.request_animation_frame();
-                ease_out(p)
-            }
-            None => {
-                self.entering.remove(id);
-                1.
-            }
+        if !self.entering.is_empty() || !self.panel_moves.is_empty() {
+            window.request_animation_frame();
         }
     }
 
-    fn card(&mut self, a: &AccountView, at: Place, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn card(&self, a: &AccountView, at: Place, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let t = at.theme;
         let at = Place { behind: t.surface, ..at };
         let account = &a.account;
         let id = &account.id;
         let p = provider(account.kind);
-        let entrance = self.entrance(id, window);
-        let snap = self.snaps.get(id).cloned();
+        let entrance = self.entering.get(id).and_then(|start| progress(*start, RISE)).map_or(1., ease_out);
+        let snap = self.snaps.get(id);
         let busy = self.busy.contains(id);
-        let usage = snap.as_ref().and_then(|s| s.usage.as_ref());
+        let usage = snap.and_then(|s| s.usage.as_ref());
 
         let body = div().flex().flex_col().gap(px(14.)).px(px(16.)).pt(px(12.)).pb(px(16.)).when(busy, |b| b.opacity(0.55));
-        let body = match &snap {
+        let body = match snap {
             None => body.child(meters::skeleton(0, t)).child(meters::skeleton(1, t)),
             Some(Snapshot { error: Some(error), .. }) => body
                 .child(callout(Tone::Danger, "alert", t).child(para(12.5, error.clone())))
@@ -1081,7 +1105,7 @@ impl MainView {
                     })),
             );
 
-        let status = match &snap {
+        let status = match snap {
             _ if busy => "Refreshing…".to_string(),
             None => "Waiting…".into(),
             Some(s) => format!("Updated {}", ago(s.fetched_at)),
@@ -1160,7 +1184,7 @@ impl MainView {
             return None;
         }
         let gap = px(if after_codex { 0. } else { 6. });
-        let path = a.account.data_path.clone().unwrap_or_default();
+        let path = a.account.data_path.as_deref().unwrap_or_default();
         if a.profile_active {
             let synced = self.state.as_ref().is_some_and(|s| s.settings.sync_claude_vscode);
             let linked = cfg!(windows) && a.account.kind == ProviderKind::ClaudePlan && synced;
@@ -1253,12 +1277,12 @@ impl MainView {
     /// The token sections of a card, closed to one summary line until opened, and
     /// with a Session | Week switch when the plan has both limits.
     fn tokens_panel(
-        &mut self,
+        &self,
         id: &str,
         list: &[TokenUsage],
-        source: &str,
+        source: &'static str,
         at: Place,
-        window: &mut Window,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let t = at.theme;
@@ -1269,11 +1293,6 @@ impl MainView {
         let open = self.panels.open.contains(id);
 
         let moving = self.panel_moves.get(id).copied().and_then(|(kind, start)| Some((kind, progress(start, PANEL)?)));
-        if moving.is_some() {
-            window.request_animation_frame();
-        } else {
-            self.panel_moves.remove(id);
-        }
         let toggling = matches!(moving, Some((PanelMove::Toggle, _))).then(|| ease(moving.map_or(1., |m| m.1)));
         // 0 = closed, 1 = open.
         let openness = match toggling {
@@ -1283,7 +1302,8 @@ impl MainView {
         };
 
         // Opening, closing and changing tabs ease the height of what's inside.
-        let spot = self.spot(&format!("tokens-{id}").into());
+        let group: SharedString = format!("tokens-{id}").into();
+        let spot = self.spot(&group);
         let full = f32::from(spot.get().size.height);
         let view = div().pt(px(10.));
         let drawer = match moving {
@@ -1303,7 +1323,6 @@ impl MainView {
         };
 
         let fade = toggling.unwrap_or(1.);
-        let group: SharedString = format!("tokens-{id}").into();
         let toggle = div()
             .id("toggle")
             .group(group.clone())
@@ -1713,21 +1732,20 @@ impl Render for MainView {
         let bar = self.scrollbar("page-bar", &scroll, topbar_height, t.bg, t, cx);
         let width = full - if bar.is_some() { 10. } else { 0. };
 
+        if let Some(usage) = &mut self.usage {
+            usage.prepare();
+        } else {
+            self.prepare_cards(window);
+        }
         let page = self.state.as_ref().map(|state| {
             let (topbar, content) = if let Some(usage) = &self.usage {
-                (self.usage_topbar(narrow, at, cx), Err(self.usage_view(usage, narrow, at, cx)))
+                (self.usage_topbar(narrow, at, cx), self.usage_view(usage, narrow, at, cx))
             } else if state.accounts.is_empty() {
-                (self.topbar(state, narrow, at, cx), Err(self.empty(state, at, cx).into_any_element()))
+                (self.topbar(state, narrow, at, cx), self.empty(state, at, cx).into_any_element())
             } else {
-                (self.topbar(state, narrow, at, cx), Ok(state.accounts.clone()))
+                (self.topbar(state, narrow, at, cx), self.grid(&state.accounts, width, narrow, at, window, cx).into_any_element())
             };
-            (topbar.relative().child(mark(&topbar_spot)), content)
-        });
-        let page = page.map(|(topbar, content)| {
-            let content = match content {
-                Ok(accounts) => self.grid(&accounts, width, narrow, at, window, cx).into_any_element(),
-                Err(other) => other,
-            };
+            let topbar = topbar.relative().child(mark(&topbar_spot));
             div().flex_1().min_w_0().h_full().flex().flex_col().child(topbar).child(
                 div()
                     .relative()

@@ -10,6 +10,8 @@
 //!    there is no file-based sign-in (e.g. Codex stores it in the OS keyring) or the
 //!    live call fails.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -50,7 +52,6 @@ pub async fn fetch(client: &reqwest::Client, account: &Account) -> Result<Usage,
 }
 
 async fn fetch_usage(client: &reqwest::Client, account: &Account, auth: Option<Auth>) -> Result<Usage, UsageError> {
-    let over = account.data_path.as_deref();
     let live_err = match auth {
         Some(auth) => match fetch_live(client, &auth).await {
             Ok(u) => return Ok(u),
@@ -59,7 +60,13 @@ async fn fetch_usage(client: &reqwest::Client, account: &Account, auth: Option<A
         None => None,
     };
 
-    match from_logs(over) {
+    // The fallback walks the entire sessions tree and can read several MiB.
+    // Let other providers continue while this account is waiting for disk.
+    let over = account.data_path.clone();
+    let fallback = tokio::task::spawn_blocking(move || from_logs(over.as_deref()))
+        .await
+        .unwrap_or_else(|_| Err(UsageError::Setup("Could not read the Codex session logs.".into())));
+    match fallback {
         Ok(mut usage) => {
             let why = match &live_err {
                 Some(UsageError::Unauthorized) | Some(UsageError::Forbidden(_)) => {
@@ -246,7 +253,10 @@ fn from_logs(over: Option<&str>) -> Result<Usage, UsageError> {
 
 /// Newest `.jsonl` files under `sessions/` (which is laid out as YYYY/MM/DD).
 fn recent_logs(dir: &Path) -> Vec<(DateTime<Utc>, PathBuf)> {
-    let mut out = Vec::new();
+    // Keep the oldest of the selected files at the top. The sequence number
+    // preserves discovery order for files with the same modification time.
+    let mut newest = BinaryHeap::with_capacity(MAX_FILES + 1);
+    let mut sequence = 0usize;
     let mut stack = vec![(dir.to_path_buf(), 0u8)];
     while let Some((d, depth)) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&d) else { continue };
@@ -257,13 +267,15 @@ fn recent_logs(dir: &Path) -> Vec<(DateTime<Utc>, PathBuf)> {
                 stack.push((p, depth + 1));
             } else if ft.is_file() && p.extension().is_some_and(|x| x == "jsonl") {
                 let m = e.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
-                out.push((DateTime::<Utc>::from(m), p));
+                newest.push((Reverse(m), sequence, p));
+                if newest.len() > MAX_FILES {
+                    newest.pop();
+                }
+                sequence += 1;
             }
         }
     }
-    out.sort_by_key(|e| std::cmp::Reverse(e.0));
-    out.truncate(MAX_FILES);
-    out
+    newest.into_sorted_vec().into_iter().map(|(Reverse(m), _, p)| (m.into(), p)).collect()
 }
 
 pub(crate) struct Found {
@@ -422,6 +434,24 @@ mod tests {
     fn ignores_lines_without_limits() {
         assert!(parse_line(r#"{"payload":{"rate_limits":null}}"#, t(0)).is_none());
         assert!(parse_line("not json", t(0)).is_none());
+    }
+
+    #[test]
+    fn history_scan_keeps_only_the_newest_files_in_order() {
+        let root = std::env::temp_dir().join(format!("usagecheck-recent-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        // Alternate old and new timestamps across the alphabetic listing.
+        let mut expected = Vec::new();
+        for i in 0..(2 * MAX_FILES) {
+            let rank = (i % 2) * MAX_FILES + i / 2;
+            let modified = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000 + rank as u64 * 10);
+            let path = root.join(format!("{i:02}.jsonl"));
+            File::create(&path).unwrap().set_modified(modified).unwrap();
+            expected.push((DateTime::<Utc>::from(modified), path));
+        }
+        expected.sort_by_key(|e| Reverse(e.0));
+        assert_eq!(recent_logs(&root), expected[..MAX_FILES]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
