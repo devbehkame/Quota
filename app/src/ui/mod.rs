@@ -4,7 +4,7 @@ pub mod assets;
 mod controls;
 mod dialogs;
 mod elements;
-mod format;
+pub mod format;
 mod input;
 mod main_window;
 mod meters;

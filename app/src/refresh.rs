@@ -5,10 +5,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Local};
 use futures::StreamExt;
 use usage_core::{ProviderKind, Snapshot, UsageError};
 
 use crate::app::{AppHandle, Event};
+use crate::ui::format::clock;
 use crate::{secrets, tray};
 
 const STALE_PREFIX: &str = "Showing the last values seen.";
@@ -16,9 +18,13 @@ const STALE_PREFIX: &str = "Showing the last values seen.";
 const MIN_AUTO_GAP: Duration = Duration::from_secs(60);
 /// Clicking Refresh repeatedly re-uses a result this fresh instead of re-asking.
 const MIN_MANUAL_GAP: Duration = Duration::from_secs(20);
-/// After "too many requests", wait this long (doubling up to the max) before asking again.
+/// After "too many requests", wait this long (doubling up to the max) before asking
+/// again, unless the provider says how long to wait.
 const BACKOFF_START: Duration = Duration::from_secs(5 * 60);
 const BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
+/// Bounds on the wait a provider can ask for, in case it sends something odd.
+const RETRY_AFTER_MIN: Duration = MIN_AUTO_GAP;
+const RETRY_AFTER_MAX: Duration = Duration::from_secs(24 * 60 * 60);
 /// Allow all providers to progress together, but bound keyring and disk work for large profile lists.
 const MAX_CONCURRENT: usize = 16;
 
@@ -44,17 +50,36 @@ impl Pace {
         self.last_fetch.get(id).is_some_and(|t| now.duration_since(*t) < gap)
             || self.cooldown.get(id).is_some_and(|(until, _)| *until > now)
     }
+
+    /// Starts a cooldown and returns its length. The provider's own wait wins:
+    /// asking again before it ends only gets refused again.
+    fn back_off(&mut self, id: &str, retry_after: Option<Duration>, now: Instant) -> Duration {
+        let wait = match retry_after {
+            Some(asked) => asked.clamp(RETRY_AFTER_MIN, RETRY_AFTER_MAX),
+            None => self.cooldown.get(id).map_or(BACKOFF_START, |(_, b)| (*b * 2).min(BACKOFF_MAX)),
+        };
+        self.cooldown.insert(id.to_string(), (now + wait, wait));
+        wait
+    }
+
+    /// A new key or folder is a different sign-in, so the old one's limits don't apply.
+    pub fn reset(&mut self, id: &str) {
+        self.last_fetch.remove(id);
+        self.cooldown.remove(id);
+    }
+}
+
+/// When a wait ends, as a clock time: unlike "in 5 minutes", it stays true while
+/// it's on screen. Rounded up, so asking at that minute is never too early.
+fn wait_end(now: DateTime<Local>, wait: Duration) -> DateTime<Local> {
+    now + wait + Duration::from_secs(59)
 }
 
 /// A fetch can be in flight when its account is removed. Also called on
 /// completion in that case, to discard anything it added after removal.
 pub fn forget(app: &AppHandle, id: &str) {
     app.state.locks.lock().unwrap().remove(id);
-    {
-        let mut pace = app.state.pace.lock().unwrap();
-        pace.last_fetch.remove(id);
-        pace.cooldown.remove(id);
-    }
+    app.state.pace.lock().unwrap().reset(id);
     app.state.snapshots.lock().unwrap().remove(id);
     app.weeks.forget_logs(id);
     app.history.forget(id);
@@ -91,7 +116,7 @@ pub async fn refresh(app: &AppHandle, id: &str, trigger: Trigger) -> Result<(), 
             let handle = app.clone();
             app.spawn_blocking(move || {
                 crate::weekly::apply(&handle, &account, &mut usage);
-                handle.history.record(&account.id, &usage.meters, chrono::Local::now().date_naive());
+                handle.history.record(&account.id, &usage.meters, Local::now().date_naive());
                 usage
             }).await.map_err(|_| UsageError::Offline("Could not process local usage history.".into()))
         }
@@ -116,16 +141,11 @@ pub async fn refresh(app: &AppHandle, id: &str, trigger: Trigger) -> Result<(), 
         // The local app (e.g. Antigravity) is closed: keep the last numbers we saw.
         Err(UsageError::Offline(msg)) => keep_previous(msg),
         // Too many requests: back off, and keep showing the last numbers meanwhile.
-        Err(UsageError::RateLimited) => {
-            let wait = {
-                let mut pace = state.pace.lock().unwrap();
-                let next = pace.cooldown.get(id).map(|(_, b)| (*b * 2).min(BACKOFF_MAX)).unwrap_or(BACKOFF_START);
-                pace.cooldown.insert(id.to_string(), (Instant::now() + next, next));
-                next
-            };
+        Err(UsageError::RateLimited { retry_after }) => {
+            let wait = state.pace.lock().unwrap().back_off(id, retry_after, Instant::now());
             keep_previous(format!(
-                "The provider asked Quota to slow down, so it will try again in {} minutes.",
-                wait.as_secs() / 60
+                "The provider asked Quota to slow down. It can check again after {}.",
+                clock(&wait_end(Local::now(), wait))
             ))
         }
         other => {
@@ -194,6 +214,8 @@ pub type AccountLocks = std::sync::Mutex<std::collections::HashMap<String, Arc<t
 
 #[cfg(test)]
 mod tests {
+    use chrono::TimeZone;
+
     use super::*;
 
     #[test]
@@ -220,5 +242,31 @@ mod tests {
             assert!(!pace.should_wait("a", trigger, now + BACKOFF_START));
             assert!(!pace.should_wait("other", trigger, now));
         }
+        pace.reset("a");
+        assert!(!pace.should_wait("a", Trigger::Auto, now));
+    }
+
+    #[test]
+    fn the_wait_the_provider_asks_for_wins_over_guessing() {
+        let mut pace = Pace::default();
+        let now = Instant::now();
+        assert_eq!(pace.back_off("a", None, now), BACKOFF_START);
+        assert_eq!(pace.back_off("a", None, now), BACKOFF_START * 2);
+        // Longer than the most Quota would wait by itself.
+        let asked = Duration::from_secs(1854);
+        assert_eq!(pace.back_off("a", Some(asked), now), asked);
+        assert!(pace.should_wait("a", Trigger::Manual, now + BACKOFF_MAX));
+        assert!(!pace.should_wait("a", Trigger::Manual, now + asked));
+        assert_eq!(pace.back_off("a", Some(Duration::ZERO), now), RETRY_AFTER_MIN);
+        assert_eq!(pace.back_off("a", Some(Duration::MAX), now), RETRY_AFTER_MAX);
+        assert_eq!(pace.back_off("a", None, now), BACKOFF_MAX);
+    }
+
+    #[test]
+    fn the_time_shown_is_never_too_early() {
+        let now = Local.with_ymd_and_hms(2026, 12, 27, 13, 35, 46).unwrap();
+        let shown = |secs| wait_end(now, Duration::from_secs(secs)).format("%H:%M").to_string();
+        assert_eq!(shown(1854), "14:07");
+        assert_eq!(shown(14), "13:36");
     }
 }

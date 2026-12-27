@@ -78,7 +78,7 @@ mod win {
     }
 }
 
-fn clock(t: &DateTime<Local>) -> String {
+pub fn clock(t: &DateTime<Local>) -> String {
     #[cfg(windows)]
     if let Some(s) = win::time(t) {
         return s;

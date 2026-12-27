@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use thiserror::Error;
 
 /// Errors are shown directly in the UI, so messages are written for people
@@ -14,7 +16,10 @@ pub enum UsageError {
     #[error("Access denied (HTTP 403): {0}")]
     Forbidden(String),
     #[error("The provider is rate limiting requests. Try again in a minute.")]
-    RateLimited,
+    RateLimited {
+        /// How long the provider said to wait (`Retry-After`), if it did.
+        retry_after: Option<Duration>,
+    },
     #[error("Provider returned HTTP {status}: {message}")]
     Http { status: u16, message: String },
     #[error("Network error: {0}")]

@@ -322,6 +322,9 @@ pub async fn update_account(
     if let Some(s) = &input.secret {
         secrets::set(&account.id, s)?;
     }
+    if changed_folder || input.secret.is_some() {
+        state.pace.lock().unwrap().reset(&id);
+    }
     widget::notify(&app);
     Ok(view(account))
 }

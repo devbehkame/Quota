@@ -1,4 +1,7 @@
+use std::time::Duration;
+
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
+use reqwest::header::{HeaderMap, RETRY_AFTER};
 use reqwest::{RequestBuilder, StatusCode};
 use serde_json::Value;
 
@@ -11,14 +14,20 @@ pub async fn send_json(req: RequestBuilder) -> Result<Value, UsageError> {
     if status.is_success() {
         return resp.json::<Value>().await.map_err(UsageError::from);
     }
+    let retry_after = retry_after(resp.headers());
     let body = resp.text().await.unwrap_or_default();
     let message = error_message(&body);
     Err(match status {
         StatusCode::UNAUTHORIZED => UsageError::Unauthorized,
         StatusCode::FORBIDDEN => UsageError::Forbidden(message),
-        StatusCode::TOO_MANY_REQUESTS => UsageError::RateLimited,
+        StatusCode::TOO_MANY_REQUESTS => UsageError::RateLimited { retry_after },
         s => UsageError::Http { status: s.as_u16(), message },
     })
+}
+
+/// `Retry-After` in seconds. Its rarer date form is treated as missing.
+fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    headers.get(RETRY_AFTER)?.to_str().ok()?.trim().parse().ok().map(Duration::from_secs)
 }
 
 /// Pulls a human-readable message out of a provider error body.
@@ -158,6 +167,18 @@ mod tests {
         let b = timestamp(&Value::from(1_770_412_938_i64)).unwrap();
         assert_eq!(a, b);
         assert!(timestamp(&Value::from("2026-02-06T22:00:00+00:00")).is_some());
+    }
+
+    #[test]
+    fn reads_retry_after() {
+        let of = |v: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(RETRY_AFTER, v.parse().unwrap());
+            retry_after(&h)
+        };
+        assert_eq!(of("1854"), Some(Duration::from_secs(1854)));
+        assert_eq!(of("Wed, 21 Oct 2026 07:28:00 GMT"), None);
+        assert_eq!(retry_after(&HeaderMap::new()), None);
     }
 
     #[test]
