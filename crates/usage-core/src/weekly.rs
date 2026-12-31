@@ -9,6 +9,10 @@
 //! estimated between refreshes. When the weekly percentage rises and this PC was
 //! busy within the last half hour (the services update the percentage a little
 //! after the work), the rise counts as this PC; otherwise it was another device.
+//! Two devices busy at once would both claim the same rise, so this PC gets no
+//! more than its work can explain: whatever the limit rose by over a stretch of
+//! work is the most that work cost, so the stretch with the smallest rise for its
+//! work gives a top rate, and each rise counts only up to that (see [`Track::most`]).
 //! A rise Quota couldn't watch (before it started, or across a long gap such as
 //! the PC asleep) is "unsplit". Once Quota has seen how much of the limit this
 //! PC's work uses, it estimates this PC's part of the unsplit usage from the
@@ -42,6 +46,10 @@ pub struct Track {
     pub unsplit_pct: f64,
     pub unsplit_units: f64,
     pub tracked_since: DateTime<Utc>,
+    /// Readings at least [`LAG`] apart, oldest first: when, this PC's work since
+    /// `window_start`, and the percentage. Missing in files from older versions.
+    #[serde(default)]
+    pub readings: Vec<(DateTime<Utc>, f64, f64)>,
 }
 
 /// Two reset times this close are the same window (the reported time can wobble).
@@ -52,6 +60,11 @@ const DROP: f64 = 1.0;
 const MAX_GAP: i64 = 60 * 60;
 /// The percentage can lag the work by this much.
 const LAG: i64 = 30 * 60;
+/// A stretch must hold this much of this PC's work to say what the rest cost:
+/// a few replies could be from a cheaper model, or too few to move the percentage.
+const TYPICAL: f64 = 0.25;
+/// The services report whole percentages, so a rise can be this much larger.
+const ROUNDING: f64 = 1.0;
 
 /// Rough relative cost of tokens, like the providers' prices: cached input is
 /// cheap, output is dear. Only used to compare this PC's work over time.
@@ -89,6 +102,7 @@ pub fn begin(
         unsplit_pct: if last_seen.is_some() { 0.0 } else { pct },
         unsplit_units: 0.0,
         tracked_since: if last_seen.is_some() { start } else { now },
+        readings: Vec::new(),
     };
 
     let Some(prev) = prev else {
@@ -139,6 +153,59 @@ impl Track {
         self.last_pct = pct;
         self.last_units = Some(work);
         self.last_seen = now;
+        let due = match self.readings.last() {
+            Some(&(at, w, p)) => (now - at).num_seconds() >= LAG && (w, p) != (work, pct),
+            None => (work, pct) != (0.0, 0.0),
+        };
+        if due {
+            self.readings.push((now, work, pct));
+        }
+    }
+
+    /// The most a unit of this PC's work can have cost, in percentage points: the
+    /// rate over the stretch of work that moved the percentage least. `None` until
+    /// there's a long enough stretch.
+    fn top_rate(&self, points: &[(f64, f64)]) -> Option<f64> {
+        let enough = self.last_units? * TYPICAL;
+        let mut top: Option<f64> = None;
+        for (i, from) in points.iter().enumerate() {
+            // The percentage is taken one reading later than the work, as it can lag.
+            for to in points[i..].windows(2).skip(1) {
+                let work = to[0].0 - from.0;
+                if work > 0.0 && work >= enough {
+                    let rate = ((to[1].1 - from.1).max(0.0) + ROUNDING) / work;
+                    top = Some(top.map_or(rate, |t| t.min(rate)));
+                }
+            }
+        }
+        top
+    }
+
+    /// The most of the limit (percentage points) this PC's work can have used:
+    /// each rise counts only as far as the work done around it can explain.
+    fn most(&self) -> Option<f64> {
+        // The window began with nothing used.
+        let mut points = vec![(0.0, 0.0)];
+        points.extend(self.readings.iter().map(|&(_, work, pct)| (work, pct)));
+        let now = (self.last_units?, self.last_pct);
+        let settled = self.readings.last().is_some_and(|r| (self.last_seen - r.0).num_seconds() >= LAG);
+        if settled {
+            points.push(now);
+        }
+        let rate = self.top_rate(&points)?;
+        if !settled {
+            points.push(now);
+        }
+        let (mut most, mut pending) = (0.0, 0.0);
+        for p in points.windows(2) {
+            let cost = (p[1].0 - p[0].0).max(0.0) * rate;
+            let counted = (p[1].1 - p[0].1).max(0.0).min(pending + cost);
+            most += counted;
+            // Can still show up later: this work, as the percentage lags, and what
+            // hasn't added up to a whole point yet.
+            pending = (pending + cost - counted).min(cost + ROUNDING);
+        }
+        Some(most)
     }
 
     pub fn share(&self) -> WeeklyShare {
@@ -154,7 +221,7 @@ impl Track {
         } else {
             (0.0, unsplit)
         };
-        let this_pc = watched_pc + from_unsplit;
+        let this_pc = (watched_pc + from_unsplit).min(self.most().unwrap_or(f64::INFINITY));
         WeeklyShare {
             used,
             this_pc,
@@ -230,6 +297,73 @@ mod tests {
         let t = step(None, 0.0, 4 * DAY, 0.0, 0);
         let t = step(Some(&t), 20.0, 4 * DAY, 9_000.0, 300); // PC asleep for 5 hours
         assert_eq!(parts(&t), (20.0, 0.0, 0.0, 20.0));
+    }
+
+    /// Refreshes every 5 minutes; each entry is half an hour of (this PC's
+    /// work, the other device's), at 1,000 units a point.
+    fn two_devices(halves: &[(f64, f64)]) -> (Track, Track) {
+        let start = step(None, 0.0, 7 * DAY, 0.0, 0);
+        let (mut a, mut b) = (start.clone(), start);
+        let (mut work_a, mut work_b, mut now) = (0.0, 0.0, 0);
+        for (da, db) in halves {
+            for _ in 0..6 {
+                now += 5;
+                work_a += da / 6.0;
+                work_b += db / 6.0;
+                let pct = ((work_a + work_b) / 1_000.0 + 1e-9).floor();
+                a = step(Some(&a), pct, 7 * DAY, work_a, now);
+                b = step(Some(&b), pct, 7 * DAY, work_b, now);
+            }
+        }
+        (a, b)
+    }
+
+    #[test]
+    fn two_devices_busy_at_once_do_not_both_claim_the_rise() {
+        // Both always busy, taking turns at the heavy work: 11.8 points and 35.8.
+        let mut halves = vec![(200.0, 3_000.0); 6];
+        halves.extend([(5_000.0, 200.0); 2]);
+        halves.extend([(100.0, 2_900.0); 6]);
+        let (a, b) = two_devices(&halves);
+        assert_eq!(a.last_pct, 47.0);
+        // Going by activity alone, each would claim everything.
+        assert_eq!((a.pc_pct, b.pc_pct), (47.0, 47.0));
+        let (a, b) = (a.share(), b.share());
+        // Never less than its real part, and over by no more than rounding and
+        // what the other device did while waiting for the percentage to catch up.
+        assert!((11.8..19.0).contains(&a.this_pc), "{a:?}");
+        assert!((35.8..43.0).contains(&b.this_pc), "{b:?}");
+        assert_eq!(a.this_pc + a.other, 47.0);
+    }
+
+    #[test]
+    fn a_device_on_its_own_keeps_the_whole_rise() {
+        let mut halves = vec![(300.0, 0.0); 10];
+        halves.extend([(6_000.0, 0.0), (0.0, 0.0), (50.0, 0.0), (4_000.0, 0.0), (900.0, 0.0)]);
+        for n in 1..=halves.len() {
+            let (a, _) = two_devices(&halves[..n]);
+            assert_eq!(a.share().this_pc, a.last_pct, "after {n} half hours");
+        }
+    }
+
+    #[test]
+    fn work_the_percentage_has_not_caught_up_with_is_not_judged_yet() {
+        let t = step(None, 0.0, 4 * DAY, 0.0, 0);
+        let t = step(Some(&t), 5.0, 4 * DAY, 5_000.0, 5);
+        let t = step(Some(&t), 5.0, 4 * DAY, 20_000.0, 35); // 15 points still to come
+        let t = step(Some(&t), 20.0, 4 * DAY, 20_000.0, 60);
+        assert_eq!(t.share().this_pc, 20.0);
+        let t = step(Some(&t), 20.0, 4 * DAY, 20_000.0, 90);
+        assert_eq!(t.share().this_pc, 20.0);
+    }
+
+    #[test]
+    fn loads_what_older_versions_saved() {
+        let t = step(None, 30.0, 4 * DAY, 5_000.0, 0);
+        let mut old = serde_json::to_value(&t).unwrap();
+        old.as_object_mut().unwrap().remove("readings");
+        let back: Track = serde_json::from_value(old).unwrap();
+        assert_eq!(back, Track { readings: Vec::new(), ..t });
     }
 
     #[test]

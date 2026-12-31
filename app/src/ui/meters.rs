@@ -316,8 +316,8 @@ fn share_view(s: &WeeklyShare, name: &'static str, t: &'static Theme) -> Statefu
         .mt(px(4.))
         .tooltip(move |window, cx| {
             let mut about = format!(
-                "Estimated. Your {name}'s usage that went up while this PC was in use (within half an hour) counts as this PC; \
-                 what went up while it was idle was another device, the website or the phone app."
+                "Estimated. Your {name}'s usage that went up while this PC was in use (within half an hour) counts as this PC, \
+                 up to what its tokens can explain; the rest was another device, the website or the phone app."
             );
             if estimated || unsplit {
                 let since = date_label(tracked_since);
